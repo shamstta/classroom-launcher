@@ -29,15 +29,12 @@ impl Route {
     }
 
     fn model(self) -> &'static str {
-        match self {
-            Self::StaffClaude => "claude-haiku-4-5-20251001",
-            Self::StudentAuto => "tta-auto",
-        }
+        "tta-auto"
     }
 
     fn provider(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::StaffClaude => ("tta_classroom_claude", "TTA Classroom Claude", "anthropic"),
+            Self::StaffClaude => ("tta_classroom_claude", "TTA Auto", "tta"),
             Self::StudentAuto => ("tta_classroom_student", "TTA Auto", "tta"),
         }
     }
@@ -54,7 +51,7 @@ impl Route {
 
     fn available(self, catalog: &serde_json::Value) -> bool {
         catalog["data"].as_array().is_some_and(|rows| {
-            (self == Self::StaffClaude || rows.len() == 1)
+            rows.len() == 1
                 && rows
                     .iter()
                     .any(|row| row["id"] == self.model() && row["owned_by"] == self.provider().2)
@@ -62,14 +59,11 @@ impl Route {
     }
 
     fn unavailable(self) -> &'static str {
-        match self {
-            Self::StaffClaude => "Classroom has no funded Claude model available for this signed-in project.",
-            Self::StudentAuto => "TTA Auto is unavailable for this signed-in project. OpenCode remains available.",
-        }
+        "TTA Auto is unavailable for this signed-in project. Private local OpenCode may still be available."
     }
 }
 
-fn account_access(device: Option<&NativeDevice>) -> Access {
+pub fn account_access(device: Option<&NativeDevice>) -> Access {
     let Some(device) = device.filter(|device| device.active()) else {
         return Access::SignedOut;
     };
@@ -91,18 +85,6 @@ static STOP_CODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Asks the running Code request to stop. Edits already made stay in the folder.
 pub fn stop_code() {
     STOP_CODE.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Counts Chat Stop clicks; a Chat question that sees the count change stops resending.
-static CHAT_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Asks the running Chat question to stop resending.
-pub fn stop_chat() {
-    CHAT_STOPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-}
-
-fn chat_stops() -> u64 {
-    CHAT_STOPS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Where Code keeps its conversations: one folder for remembered (private PC) accounts,
@@ -281,6 +263,20 @@ To raise the allowance, ask the TTA AI administrator.".to_owned()
     })
 }
 
+/// Match bounded, published gateway messages rather than echoing backend failures.
+fn known_gateway_failure(status: u16, reason: &str) -> Option<&'static str> {
+    match (status, reason) {
+        (502, "Claude took too long to reply. No retry was sent. The reservation remains held pending verification.") =>
+            Some("Claude took too long to reply. No retry was sent. The reservation remains held pending verification."),
+        (502, "Claude did not return a verifiable result. The reservation remains held." |
+              "Provider usage is unverified. The reservation remains held.") =>
+            Some("The provider result could not be verified. The reservation remains held."),
+        (503, "Private Qwen is unavailable for this project." | "The private model is unavailable.") =>
+            Some("The private model is unavailable. No retry was sent."),
+        _ => None,
+    }
+}
+
 /// Adds the gateway's own reason (and what to try) to a failed Codex turn.
 /// Codex reports it as "unexpected status 502 Bad Gateway: <reason>, url: ...".
 pub(super) fn gateway_failure(message: &str, reported: Option<&str>) -> Option<String> {
@@ -290,12 +286,7 @@ pub(super) fn gateway_failure(message: &str, reported: Option<&str>) -> Option<S
     let reason = reason.split(", url:").next().unwrap_or(reason).trim();
     let reason: String = reason.chars().filter(|ch| !ch.is_control()).take(300).collect();
     if reason.is_empty() { return None; }
-    let hint = if reason.contains("usage is unverified") {
-        " The assistant tried to write more in one reply than the TTA gateway allows (about 1,000 tokens, \
-roughly 40 lines of code). Ask for a smaller piece, for example \u{201c}add only the page header\u{201d}, \
-or type \u{201c}continue in smaller steps\u{201d}. Your saved files are safe."
-    } else { "" };
-    Some(format!("{message} (The gateway said: \u{201c}{reason}\u{201d}){hint}"))
+    Some(format!("{message} (The gateway said: “{reason}”)"))
 }
 
 /// Conversation size planned for when staff use their own key (no TTA reply cap).
@@ -497,7 +488,7 @@ mod platform {
             )
             .map_err(|error| {
                 if error.status == Some(503) {
-                    "Classroom Claude funding or this project's Claude route is unavailable.".into()
+                    "TTA Auto is unavailable for this project.".into()
                 } else {
                     error.message
                 }
@@ -653,18 +644,10 @@ mod platform {
                 .agent
                 .request(method, &format!("{}/{path}", self.endpoint))
                 .set("Authorization", &format!("Bearer {token}"));
-            Ok(if self.route == Route::StudentAuto {
-                request.set("X-TTA-Codex-Policy", "auto").set(
-                    "X-TTA-Codex-Platform",
-                    if cfg!(target_os = "macos") {
-                        "macos"
-                    } else {
-                        "windows"
-                    },
-                )
-            } else {
-                request
-            })
+            Ok(request.set("X-TTA-Codex-Policy", "auto").set(
+                "X-TTA-Codex-Platform",
+                if cfg!(target_os = "macos") { "macos" } else { "windows" },
+            ))
         }
 
         fn verify_catalog(&self) -> Result<(), String> {
@@ -849,19 +832,12 @@ mod platform {
                     return self.claude_response(id, started, upstream, body);
                 }
             }
-            let key = upstream.header("Idempotency-Key").map(str::to_owned);
-            let first = send(upstream, body);
-            let response = match first {
-                Ok(response) if response.status() == 401 && self.own().is_none() && self.renew_after_refusal() => {
-                    crate::diagnostics::log(&format!("#{id} <- 401; sending once more with a renewed Code pass"));
-                    let mut again = match self.request(&verb, &path) {
-                        Ok(request) => request,
-                        Err(message) => return error(401, &message),
-                    };
-                    if let Some(key) = key { again = again.set("Idempotency-Key", &format!("{key}-r")); }
-                    send(again, body)
+            let response = match send(upstream, body) {
+                Ok(response) if response.status() == 401 && body.is_none() && self.renew_after_refusal() => {
+                    // Model discovery is read-only. Never resubmit generation after a refusal.
+                    self.request(&verb, &path).and_then(|again| send(again, None))
                 }
-                other => other,
+                response => response,
             };
             let Ok(response) = response else {
                 crate::diagnostics::log(&format!("#{id} <- no reply after {:.1}s", started.elapsed().as_secs_f32()));
@@ -1147,37 +1123,17 @@ mod platform {
             reason: Default::default(),
         };
         gateway.verify_catalog()?;
-        // The gateway treats a word-for-word repeat as a request it already admitted (409),
-        // even with a new Idempotency-Key, so the request identifier is also part of the body.
-        // A question the user stopped keeps running on the gateway, which refuses the same
-        // words again (409 "already admitted") until it ends. Tested: a reworded question goes
-        // through at once. So a 409 resends with a short note added to the question; the
-        // question the user sees is unchanged.
-        let mut attempt = 0u32;
-        let stops = super::chat_stops();
-        let response = loop {
-            let submission = chat_submission()?;
-            let asked = if attempt == 0 { prompt.to_owned() } else { format!("{prompt}\n\n(Asked again{}.)", ".".repeat(attempt as usize - 1)) };
-            let body = chat_body(route, history, &asked, &submission, context);
-            if body.len() > LIMIT {
-                return Err("This conversation is too long. Start a new chat.".into());
-            }
-            // Each question is its own submission. Without a fresh key the gateway treats a
-            // repeated question (such as a first "Hello") as one it already admitted.
-            let response = send(
-                gateway.request("POST", "responses")?
-                    .set("Accept", "text/event-stream")
-                    .set("Idempotency-Key", &submission),
-                Some(body.as_bytes()),
-            )?;
-            if response.status() == 409 && attempt < 4 && super::chat_stops() == stops {
-                attempt += 1;
-                crate::diagnostics::log(&format!("Chat request refused as a repeat (409); resending reworded, attempt {attempt}"));
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                continue;
-            }
-            break response;
-        };
+        let submission = chat_submission()?;
+        let body = chat_body(route, history, prompt, &submission, context);
+        if body.len() > LIMIT {
+            return Err("This conversation is too long. Start a new chat.".into());
+        }
+        let response = send(
+            gateway.request("POST", "responses")?
+                .set("Accept", "text/event-stream")
+                .set("Idempotency-Key", &submission),
+            Some(body.as_bytes()),
+        )?;
         let status = response.status();
         gateway.status.store(status, std::sync::atomic::Ordering::Relaxed);
         let stream = response.header("Content-Type").is_some_and(|kind| kind.starts_with("text/event-stream"));
@@ -1190,10 +1146,12 @@ mod platform {
             if let Some(message) = allowance_failure(status, reported.as_deref().unwrap_or_default()) {
                 return Err(message);
             }
+            if let Some(message) = known_gateway_failure(status, reported.as_deref().unwrap_or_default()) {
+                return Err(message.into());
+            }
+            if status == 409 { return Err(chat_failure(status)); }
             return Err(match (gateway.failed_upstream(), reported) {
                 (true, _) | (false, None) => chat_failure(status),
-                (false, Some(message)) if status == 409 || message.to_ascii_lowercase().contains("already admitted") =>
-                    "TTA AI thought this was a repeat of an earlier question and skipped it. Send it again.".into(),
                 (false, Some(message)) => format!("TTA AI could not answer: {}", clean(&message)),
             });
         }
@@ -1238,39 +1196,23 @@ mod platform {
             reason: Default::default(),
         };
         gateway.verify_catalog()?;
-        let mut attempt = 0u32;
-        let response = loop {
-            let submission = chat_submission()?;
-            let mut input = input.clone();
-            if attempt > 0 {
-                // A 409 means the gateway saw these exact words already; a small note makes it new.
-                input.push(serde_json::json!({"type":"message","role":"user",
-                    "content":[{"type":"input_text","text":format!("(Continue{}.)", ".".repeat(attempt as usize - 1))}]}));
-            }
-            let body = serde_json::json!({
-                "model": route.model(), "instructions": instructions, "input": input,
-                "tools": tools, "tool_choice": "auto", "parallel_tool_calls": false,
-                "store": false, "stream": true, "include": [], "prompt_cache_key": submission,
-            }).to_string();
-            if body.len() > 400_000 {
-                return Err("This OpenCode conversation is too long. Start a new session in OpenCode.".into());
-            }
-            crate::diagnostics::log(&format!("OpenCode step -> POST responses via {route:?}: {}",
-                crate::diagnostics::describe_request(body.as_bytes())));
-            let response = send(
-                gateway.request("POST", "responses")?
-                    .set("Accept", "text/event-stream")
-                    .set("Idempotency-Key", &submission),
-                Some(body.as_bytes()),
-            )?;
-            if response.status() == 409 && attempt < 4 {
-                attempt += 1;
-                crate::diagnostics::log(&format!("OpenCode step refused as a repeat (409); resending, attempt {attempt}"));
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                continue;
-            }
-            break response;
-        };
+        let submission = chat_submission()?;
+        let body = serde_json::json!({
+            "model": route.model(), "instructions": instructions, "input": input,
+            "tools": tools, "tool_choice": "auto", "parallel_tool_calls": false,
+            "store": false, "stream": true, "include": [], "prompt_cache_key": submission,
+        }).to_string();
+        if body.len() > 400_000 {
+            return Err("This OpenCode conversation is too long. Start a new session in OpenCode.".into());
+        }
+        crate::diagnostics::log(&format!("OpenCode step -> POST responses via {route:?}: {}",
+            crate::diagnostics::describe_request(body.as_bytes())));
+        let response = send(
+            gateway.request("POST", "responses")?
+                .set("Accept", "text/event-stream")
+                .set("Idempotency-Key", &submission),
+            Some(body.as_bytes()),
+        )?;
         let status = response.status();
         gateway.status.store(status, std::sync::atomic::Ordering::Relaxed);
         let stream = response.header("Content-Type").is_some_and(|kind| kind.starts_with("text/event-stream"));
@@ -1283,6 +1225,10 @@ mod platform {
             if let Some(message) = allowance_failure(status, reported.as_deref().unwrap_or_default()) {
                 return Err(message);
             }
+            if let Some(message) = known_gateway_failure(status, reported.as_deref().unwrap_or_default()) {
+                return Err(message.into());
+            }
+            if status == 409 { return Err(chat_failure(status)); }
             return Err(match (gateway.failed_upstream(), reported) {
                 (true, _) | (false, None) => chat_failure(status),
                 (false, Some(message)) => format!("TTA AI could not answer: {}", clean(&message)),
@@ -1338,6 +1284,7 @@ mod platform {
         match status {
             401 => "Classroom sign-in or project approval expired. Sign in again.",
             403 => "TTA AI chat is not approved for this account or project.",
+            409 => "This request was already accepted or is still running. No retry was sent.",
             413 => "This conversation is too long. Start a new chat.",
             429 => "TTA AI is busy or your allowance is used up. No automatic retry was sent.",
             _ => "TTA AI could not answer right now. No automatic retry was sent.",
@@ -1907,7 +1854,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                     // The elevated Windows sandbox prepares a fresh profile for about 40 s before the first request.
                     while let Some(mut request) = upstream.recv_timeout(Duration::from_secs(120)).unwrap() {
                         let policy = request.headers().iter().find(|h| h.field.equiv("X-TTA-Codex-Policy")).map(|h| h.value.as_str());
-                        assert_eq!(policy, if route == Route::StudentAuto { Some("auto") } else { None });
+                        assert_eq!(policy, if request.url().ends_with("/revoke") { None } else { Some("auto") });
                         if request.method().as_str() == "GET" {
                             let models = json!({"data":[{"id":route.model(),"owned_by":route.provider().2}]});
                             request.respond(Response::from_string(models.to_string()).with_header(header("Content-Type","application/json"))).unwrap();
@@ -2069,6 +2016,8 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                     .unwrap()
                     .unwrap();
                 assert_eq!(auth_check.url(), "/fixture/models");
+                assert_eq!(auth_check.headers().iter().filter(|header| header.field.equiv("X-TTA-Codex-Policy"))
+                    .map(|header| header.value.as_str()).collect::<Vec<_>>(), ["auto"]);
                 auth_check
                     .respond(Response::from_string("{}").with_status_code(401))
                     .unwrap();
@@ -2088,6 +2037,8 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                     .unwrap();
                 assert_eq!(forwarded.method().as_str(), "POST");
                 assert_eq!(forwarded.url(), "/fixture/responses");
+                assert_eq!(forwarded.headers().iter().filter(|header| header.field.equiv("X-TTA-Codex-Policy"))
+                    .map(|header| header.value.as_str()).collect::<Vec<_>>(), ["auto"]);
                 assert_eq!(
                     forwarded
                         .headers()
@@ -2112,7 +2063,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                 forwarded.as_reader().read_to_string(&mut body).unwrap();
                 assert_eq!(
                     body,
-                    r#"{"model":"claude-haiku-4-5-20251001","stream":true}"#
+                    r#"{"model":"tta-auto","stream":true}"#
                 );
                 forwarded
                     .respond(
@@ -2134,7 +2085,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
             assert!(gateway
                 .verify_catalog()
                 .unwrap_err()
-                .contains("no funded Claude"));
+                .contains("TTA Auto is unavailable"));
             let browser = ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(3))
                 .build();
@@ -2160,7 +2111,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                     Err(ureq::Error::Status(400, _))
                 ));
                 let response = send_fixture("/nonce/responses")
-                    .send_string(r#"{"model":"claude-haiku-4-5-20251001","stream":true}"#)
+                    .send_string(r#"{"model":"tta-auto","stream":true}"#)
                     .unwrap();
                 assert_eq!(response.header("Content-Type"), Some("text/event-stream"));
                 assert_eq!(
@@ -2288,11 +2239,14 @@ data: {\"type\":\"response.output_text.delta\",\"delta\":\"repeats.\"}\n\ndata: 
         assert!(error.contains("allowance used"), "{error}");
         assert!(platform::read_chat_stream(&b""[..], &mut |_: &str| {}).is_err());
 
-        // Gateway failures keep the gateway's reason and a hint.
+        // Gateway failures surface the verified status without guessing its cause.
         let usage = "unexpected status 502 Bad Gateway: Provider usage is unverified. The reservation remains held., url: http://127.0.0.1:54544/x/responses";
         let detail = gateway_failure("The Classroom gateway could not complete the request.", Some(usage)).unwrap();
         assert!(detail.contains("“Provider usage is unverified. The reservation remains held.”"), "{detail}");
-        assert!(detail.contains("smaller piece") && !detail.contains("127.0.0.1"), "{detail}");
+        assert!(!detail.contains("smaller piece") && !detail.contains("127.0.0.1"), "{detail}");
+        let timed_out = "Claude took too long to reply. No retry was sent. The reservation remains held pending verification.";
+        assert_eq!(known_gateway_failure(502, timed_out), Some(timed_out));
+        assert_eq!(known_gateway_failure(502, "Sensitive error not approved for display"), None);
         assert_eq!(gateway_failure("x", Some("stream disconnected")), None);
         let cut = codex_failure(Some("Incomplete response returned, reason: max_output_tokens"), "").unwrap();
         assert!(cut.contains("too long") && cut.contains("continue") && !cut.contains("max_output"), "{cut}");
@@ -2362,8 +2316,8 @@ data: {\"type\":\"response.output_text.delta\",\"delta\":\"repeats.\"}\n\ndata: 
         assert!(!student.available(&json!({"data":[hosted]})));
         assert!(!student
             .available(&json!({"data":[{"id":"tta-auto","owned_by":"anthropic"}]})));
-        assert!(!staff.available(&json!({"data":[model]})));
-        assert!(staff.available(&json!({"data":[hosted]})));
+        assert!(staff.available(&json!({"data":[model]})));
+        assert!(!staff.available(&json!({"data":[hosted]})));
 
         let path = Path::new(r"D:\My Project");
         assert_ne!(

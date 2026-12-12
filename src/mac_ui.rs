@@ -144,6 +144,8 @@ struct Screen {
     codex_caption: usize,
     codex_access: stock_codex::Access,
     codex_chat: Option<CodexChat>,
+    ask_button: usize,
+    ask_chat: Option<QuestionChat>,
     setup_bar: usize,
     setup_count: usize,
     setup_checklist: [usize; 2],
@@ -184,18 +186,31 @@ const OPEN_CODE_FALLBACK: isize = 19;
 const INSTALL_CODEX: isize = 20;
 const SEND_CODEX: isize = 21;
 const CLOSE_CODEX: isize = 22;
+const OPEN_ASK: isize = 23;
+const SEND_ASK: isize = 24;
+const CLOSE_ASK: isize = 25;
 
-struct CodexChat {
+struct ConversationPanel {
     window: usize,
     output: usize,
     prompt: usize,
     send: usize,
-    project: SelectedProject,
-    session: Option<String>,
     transcript: String,
 }
 
-impl Drop for CodexChat {
+struct CodexChat {
+    panel: ConversationPanel,
+    project: SelectedProject,
+    session: Option<String>,
+}
+
+struct QuestionChat {
+    panel: ConversationPanel,
+    project: String,
+    history: Vec<(bool, String)>,
+}
+
+impl Drop for ConversationPanel {
     fn drop(&mut self) {
         unsafe {
             send!(self.window as Obj, "orderOut:", (std::ptr::null_mut()): Obj => ());
@@ -331,6 +346,7 @@ fn account_changed(value: Option<AccountLabels>) {
         if value.is_none() {
             view.selected = None;
             view.codex_chat = None;
+            view.ask_chat = None;
             view.active_app = None;
             view.section = Section::Store;
             view.rows.clear();
@@ -344,6 +360,7 @@ fn account_changed(value: Option<AccountLabels>) {
             send!(view.remember as Obj, "setState:", (0): isize => ());
         }
         hide(view.sign_in, view.signed_in);
+        hide(view.ask_button, !view.signed_in);
         hide(view.remember, view.signed_in);
         hide(view.sign_out, !view.signed_in);
         hide(view.refresh_button, !view.signed_in);
@@ -1062,7 +1079,7 @@ fn open_coding(item: library::Listing) {
 
 unsafe fn choose_index(names: &[String]) -> Option<usize> {
     let alert = send!(class("NSAlert\0"), "new" => Obj);
-    send!(alert, "setMessageText:", (string("Choose a coding workspace")): Obj => ());
+    send!(alert, "setMessageText:", (string("Choose a workspace")): Obj => ());
     send!(alert, "setInformativeText:", (string("Choose an assigned workspace. Your project files stay in the folder you select.")): Obj => ());
     send!(alert, "addButtonWithTitle:", (string("Choose folder")): Obj => Obj);
     send!(alert, "addButtonWithTitle:", (string("Cancel")): Obj => Obj);
@@ -1093,7 +1110,7 @@ fn choose_coding(mut projects: Vec<(coding::Project, Option<PathBuf>)>, executab
     line("Checking the current model choices…");
     thread::spawn(move || {
         let account = ACCOUNT.lock().expect("account lock");
-        let routes = account.as_ref().and_then(|device| coding::hosted_models(device, &project.id).ok())
+        let routes = account.as_ref().and_then(|device| coding::opencode_auto_choices(device, &project.id).ok())
             .unwrap_or_default();
         post(move || {
             screen(|view| view.busy = false);
@@ -1112,15 +1129,15 @@ fn choose_model(routes: &[String]) -> Option<Option<String>> {
         let alert = send!(class("NSAlert\0"), "new" => Obj);
         send!(alert, "setMessageText:", (string("Choose a model for this project")): Obj => ());
         send!(alert, "setInformativeText:", (string(
-            "Private Local stays in the pilot. A hosted model may receive the prompt and relevant project excerpts under the current approval."
+            "Private local Qwen stays in the pilot. TTA Auto sends prompts, relevant project excerpts and tool output through the TTA gateway under existing approvals. OpenCode may use external providers already approved for this project."
         )): Obj => ());
         send!(alert, "addButtonWithTitle:", (string("Open project")): Obj => Obj);
         send!(alert, "addButtonWithTitle:", (string("Cancel")): Obj => Obj);
         let menu = send!(class("NSPopUpButton\0"), "alloc" => Obj);
         let menu = send!(menu, "initWithFrame:pullsDown:", (rect(0.0, 0.0, 300.0, 36.0)): Rect, (false): bool => Obj);
-        send!(menu, "addItemWithTitle:", (string("Private Local")): Obj => ());
+        send!(menu, "addItemWithTitle:", (string("Private local Qwen")): Obj => ());
         for route in routes {
-            send!(menu, "addItemWithTitle:", (string(route)): Obj => ());
+            send!(menu, "addItemWithTitle:", (string(if route == coding::AUTO { coding::AUTO_LABEL } else { route })): Obj => ());
         }
         send!(alert, "setAccessoryView:", (menu): Obj => ());
         let approved = send!(alert, "runModal" => isize) == 1000;
@@ -1209,7 +1226,7 @@ fn update_setup(view: &Screen) {
     let count = steps.iter().filter(|step| **step).count();
     unsafe {
         let codex_ready = view.codex_access == stock_codex::Access::Ready;
-        style_button(view.codex_button as Obj, if codex_ready { "Open Codex with TTA AI" } else { "Codex access" },
+        style_button(view.codex_button as Obj, if codex_ready { "Open Codex with TTA Auto" } else { "Codex access" },
             codex_ready && view.components_ready);
         style_button(view.install_codex as Obj, "Install / update Codex CLI", view.signed_in && !view.components_ready);
         let short = ["Google", "Codex CLI", "Workspace", "Folder", "Chat"];
@@ -1261,7 +1278,7 @@ fn open_codex() {
     }
     if screen(|view| {
         if let Some(chat) = &view.codex_chat {
-            unsafe { send!(chat.window as Obj, "makeKeyAndOrderFront:", (std::ptr::null_mut()): Obj => ()); }
+            unsafe { send!(chat.panel.window as Obj, "makeKeyAndOrderFront:", (std::ptr::null_mut()): Obj => ()); }
             true
         } else { false }
     }) == Some(true) { return; }
@@ -1284,10 +1301,10 @@ fn open_codex() {
             let saved = coding::remembered_folder(&device, &project.id).ok().flatten();
             let Some(folder) = choose_location("Use this local workspace folder", true, saved.as_deref()) else { return; };
             let disclosure = match device.role() {
-                identity::Role::Staff => "Allow the scoped TTA gateway to send your prompts and relevant tool output to hosted Claude for this session? Files stay in your local folder until you explicitly stage them.",
-                identity::Role::Student => "Student Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
+                identity::Role::Staff => "Allow TTA Auto to process prompts, relevant project excerpts and tool output? Staff coding may use approved hosted Claude. Staging always requires a separate action.",
+                identity::Role::Student => "TTA Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
             };
-            if !confirm("Open Codex with TTA AI", disclosure, "Open coding window") { return; }
+            if !confirm("Open Codex with TTA Auto", disclosure, "Open coding window") { return; }
             let selection = SelectedProject {
                 role: device.role(), seat: device.seat().into(), id: project.id.clone(), folder,
             };
@@ -1302,25 +1319,28 @@ fn open_codex() {
 }
 
 unsafe fn open_codex_panel(view: &mut Screen, project: SelectedProject, visible: bool) {
+    let heading = format!("{} · {}", project.id, project.folder.display());
+    let panel = conversation_panel(view, "Code · TTA Auto", &heading,
+        "Ask Codex to edit or test your project", SEND_CODEX, CLOSE_CODEX, visible);
+    view.codex_chat = Some(CodexChat { panel, project, session: None });
+}
+
+unsafe fn conversation_panel(view: &Screen, title: &str, heading: &str, placeholder: &str,
+    send_action: isize, close_action: isize, visible: bool) -> ConversationPanel {
     let window = send!(class("NSWindow\0"), "alloc" => Obj);
     let window = send!(window, "initWithContentRect:styleMask:backing:defer:",
         (rect(0.0, 0.0, 650.0, 500.0)): Rect, (3): usize, (2): usize, (false): bool => Obj);
     send!(window, "setReleasedWhenClosed:", (false): bool => ());
-    send!(window, "setTitle:", (string("Codex with TTA AI")): Obj => ());
+    send!(window, "setTitle:", (string(title)): Obj => ());
     send!(window, "center" => ());
     let content = send!(window, "contentView" => Obj);
     send!(window, "setBackgroundColor:", (color(CANVAS)): Obj => ());
     send!(content, "setWantsLayer:", (true): bool => ());
     let layer = send!(content, "layer" => Obj);
     send!(layer, "setBackgroundColor:", (send!(color(CANVAS), "CGColor" => Obj)): Obj => ());
-    let app_title = match project.role {
-        identity::Role::Staff => "Codex in Classroom · Staff",
-        identity::Role::Student => "Codex in Classroom · Student",
-    };
-    text(content, app_title, rect(18.0, 465.0, 614.0, 24.0), 15.0, true);
-    let info = text(content, &format!("{}  ·  {}", project.id, project.folder.display()),
-        rect(18.0, 444.0, 614.0, 20.0), 12.0, false);
-    send!(info, "setToolTip:", (string(&project.folder.display().to_string())): Obj => ());
+    text(content, title, rect(18.0, 465.0, 614.0, 24.0), 15.0, true);
+    let info = text(content, heading, rect(18.0, 444.0, 614.0, 20.0), 12.0, false);
+    send!(info, "setToolTip:", (string(heading)): Obj => ());
     let scroll = send!(class("NSScrollView\0"), "alloc" => Obj);
     let scroll = send!(scroll, "initWithFrame:", (rect(18.0, 108.0, 614.0, 335.0)): Rect => Obj);
     send!(scroll, "setHasVerticalScroller:", (true): bool => ());
@@ -1335,35 +1355,122 @@ unsafe fn open_codex_panel(view: &mut Screen, project: SelectedProject, visible:
     send!(scroll, "release" => ());
     let prompt = send!(class("NSTextField\0"), "alloc" => Obj);
     let prompt = send!(prompt, "initWithFrame:", (rect(18.0, 61.0, 614.0, 33.0)): Rect => Obj);
-    send!(prompt, "setPlaceholderString:", (string("Ask Codex to edit or test your project")): Obj => ());
+    send!(prompt, "setPlaceholderString:", (string(placeholder)): Obj => ());
     add(content, prompt);
     send!(prompt, "release" => ());
-    let send_button = primary(content, view.target as Obj, "Send", SEND_CODEX, rect(528.0, 17.0, 104.0, 35.0));
-    button(content, view.target as Obj, "Back to Classroom", CLOSE_CODEX, rect(18.0, 17.0, 150.0, 35.0));
+    let send_button = primary(content, view.target as Obj, "Send", send_action, rect(528.0, 17.0, 104.0, 35.0));
+    button(content, view.target as Obj, "Back to Classroom", close_action, rect(18.0, 17.0, 150.0, 35.0));
     if visible {
         send!(window, "makeKeyAndOrderFront:", (std::ptr::null_mut()): Obj => ());
         send!(window, "makeFirstResponder:", (prompt): Obj => bool);
     }
-    view.codex_chat = Some(CodexChat {
-        window: window as usize, output: output as usize, prompt: prompt as usize,
-        send: send_button as usize, project, session: None, transcript: String::new(),
-    });
+    ConversationPanel { window: window as usize, output: output as usize, prompt: prompt as usize,
+        send: send_button as usize, transcript: String::new() }
 }
 
 fn show_coding_event(event: stock_codex::CodingEvent) {
     screen(|view| {
         if let Some(chat) = &mut view.codex_chat {
-            crate::onboarding_ui::append_coding_event(&mut chat.transcript, event);
-            render_coding_log(chat);
+            crate::onboarding_ui::append_coding_event(&mut chat.panel.transcript, event);
+            render_conversation(&chat.panel);
         }
     });
 }
 
-fn render_coding_log(chat: &CodexChat) {
+fn render_conversation(panel: &ConversationPanel) {
     unsafe {
-        send!(chat.output as Obj, "setString:", (string(&chat.transcript)): Obj => ());
-        send!(chat.output as Obj, "scrollToEndOfDocument:", (std::ptr::null_mut()): Obj => ());
+        send!(panel.output as Obj, "setString:", (string(&panel.transcript)): Obj => ());
+        send!(panel.output as Obj, "scrollToEndOfDocument:", (std::ptr::null_mut()): Obj => ());
     }
+}
+
+fn open_ask() {
+    let device = ACCOUNT.lock().ok().and_then(|slot| slot.clone());
+    let access = stock_codex::account_access(device.as_deref());
+    if access != stock_codex::Access::Ready { line(access.message()); return; }
+    let Some(device) = device else { return; };
+    if screen(|view| {
+        if let Some(chat) = &view.ask_chat {
+            unsafe { send!(chat.panel.window as Obj, "makeKeyAndOrderFront:", (std::ptr::null_mut()): Obj => ()); }
+            true
+        } else { false }
+    }) == Some(true) { return; }
+    begin("Checking approved Classroom workspaces…", move || {
+        let result = coding::projects(&device);
+        post(move || {
+            if !device.active() { return; }
+            let projects = match result {
+                Ok(projects) => projects.into_iter().filter(coding::Project::permits_inference).collect::<Vec<_>>(),
+                Err(error) => { line(&error); return; }
+            };
+            if projects.is_empty() { line("No workspace is approved for TTA Auto Chat."); return; }
+            let names = projects.iter().map(|project| project.id.clone()).collect::<Vec<_>>();
+            let Some(project) = (unsafe { choose_index(&names) }).and_then(|index| projects.get(index)) else { return; };
+            let notice = match device.role() {
+                identity::Role::Staff => "Your questions and conversation go through TTA Auto. The school’s private model or approved hosted Claude may answer. Chat has no access to your project files.",
+                identity::Role::Student => "Your questions and conversation go through TTA Auto. It uses the school’s private model, with DeepSeek only for an approved project that has opted in. Chat has no access to your project files.",
+            };
+            if !confirm("Before you ask TTA Auto", notice, "Open Chat") { return; }
+            screen(|view| unsafe {
+                let panel = conversation_panel(view, "Chat · TTA Auto", &project.id,
+                    "Ask a question", SEND_ASK, CLOSE_ASK, true);
+                view.ask_chat = Some(QuestionChat { panel, project: project.id.clone(), history: Vec::new() });
+            });
+            line("TTA Auto Chat is ready.");
+        });
+    });
+}
+
+fn send_ask_prompt() {
+    let Some(device) = ACCOUNT.lock().ok().and_then(|slot| slot.clone()).filter(|device| device.active()) else { return; };
+    let Some((project, history, prompt)) = screen(|view| {
+        let chat = view.ask_chat.as_mut()?;
+        let field = chat.panel.prompt as Obj;
+        let prompt = unsafe {
+            let bytes = send!(send!(field, "stringValue" => Obj), "UTF8String" => *const c_char);
+            if bytes.is_null() { return None; }
+            CStr::from_ptr(bytes).to_string_lossy().trim().to_owned()
+        };
+        if prompt.is_empty() { return None; }
+        if prompt.len() > crate::onboarding_ui::MAX_PROMPT_BYTES {
+            crate::onboarding_ui::append(&mut chat.panel.transcript, "Use a shorter question.");
+            render_conversation(&chat.panel);
+            return None;
+        }
+        crate::onboarding_ui::append(&mut chat.panel.transcript, &format!("You: {prompt}"));
+        unsafe {
+            send!(field, "setStringValue:", (string("")): Obj => ());
+            send!(field, "setEnabled:", (false): bool => ());
+            send!(chat.panel.send as Obj, "setEnabled:", (false): bool => ());
+        }
+        render_conversation(&chat.panel);
+        Some((chat.project.clone(), chat.history.clone(), prompt))
+    }).flatten() else { return; };
+    begin("TTA Auto is working…", move || {
+        let mut reply = String::new();
+        let staff = device.role() == identity::Role::Staff;
+        let context = crate::chat_context::build(None, staff, None);
+        let result = stock_codex::chat_turn(&device, &project, &history, &prompt, staff, &context, |part| reply.push_str(part));
+        post(move || {
+            if !device.active() { return; }
+            screen(|view| {
+                let Some(chat) = &mut view.ask_chat else { return; };
+                if let Err(error) = result {
+                    crate::onboarding_ui::append(&mut chat.panel.transcript, &error);
+                    unsafe { send!(chat.panel.prompt as Obj, "setStringValue:", (string(&prompt)): Obj => ()); }
+                } else {
+                    crate::onboarding_ui::append(&mut chat.panel.transcript, &reply);
+                    chat.history.extend([(true, prompt), (false, reply)]);
+                }
+                render_conversation(&chat.panel);
+                unsafe {
+                    send!(chat.panel.prompt as Obj, "setEnabled:", (true): bool => ());
+                    send!(chat.panel.send as Obj, "setEnabled:", (true): bool => ());
+                }
+            });
+            line("TTA Auto Chat is ready.");
+        });
+    });
 }
 
 fn send_coding_prompt() {
@@ -1372,24 +1479,24 @@ fn send_coding_prompt() {
         let chat = view.codex_chat.as_mut()?;
         if !chat.project.matches(&device) { return None; }
         let prompt = unsafe {
-            let field = send!(chat.prompt as Obj, "stringValue" => Obj);
+            let field = send!(chat.panel.prompt as Obj, "stringValue" => Obj);
             let bytes = send!(field, "UTF8String" => *const c_char);
             if bytes.is_null() { return None; }
             std::ffi::CStr::from_ptr(bytes).to_string_lossy().trim().to_owned()
         };
         if prompt.is_empty() { return None; }
         if prompt.len() > crate::onboarding_ui::MAX_PROMPT_BYTES {
-            crate::onboarding_ui::append(&mut chat.transcript, "Use a shorter prompt, up to 8,000 characters.");
-            render_coding_log(chat);
+            crate::onboarding_ui::append(&mut chat.panel.transcript, "Use a shorter prompt, up to 8,000 characters.");
+            render_conversation(&chat.panel);
             return None;
         }
-        crate::onboarding_ui::append(&mut chat.transcript, &format!("You: {prompt}"));
+        crate::onboarding_ui::append(&mut chat.panel.transcript, &format!("You: {prompt}"));
         unsafe {
-            send!(chat.prompt as Obj, "setStringValue:", (string("")): Obj => ());
-            send!(chat.prompt as Obj, "setEnabled:", (false): bool => ());
-            send!(chat.send as Obj, "setEnabled:", (false): bool => ());
+            send!(chat.panel.prompt as Obj, "setStringValue:", (string("")): Obj => ());
+            send!(chat.panel.prompt as Obj, "setEnabled:", (false): bool => ());
+            send!(chat.panel.send as Obj, "setEnabled:", (false): bool => ());
         }
-        render_coding_log(chat);
+        render_conversation(&chat.panel);
         Some((chat.project.clone(), chat.session.clone(), prompt))
     }).flatten() else { return; };
     begin("Codex is working in your selected local folder…", move || {
@@ -1404,14 +1511,14 @@ fn send_coding_prompt() {
                 match result {
                     Ok(session) => chat.session = Some(session),
                     Err(error) => {
-                        crate::onboarding_ui::append(&mut chat.transcript, &error);
-                        unsafe { send!(chat.prompt as Obj, "setStringValue:", (string(&prompt)): Obj => ()); }
+                        crate::onboarding_ui::append(&mut chat.panel.transcript, &error);
+                        unsafe { send!(chat.panel.prompt as Obj, "setStringValue:", (string(&prompt)): Obj => ()); }
                     }
                 }
-                render_coding_log(chat);
+                render_conversation(&chat.panel);
                 unsafe {
-                    send!(chat.prompt as Obj, "setEnabled:", (true): bool => ());
-                    send!(chat.send as Obj, "setEnabled:", (true): bool => ());
+                    send!(chat.panel.prompt as Obj, "setEnabled:", (true): bool => ());
+                    send!(chat.panel.send as Obj, "setEnabled:", (true): bool => ());
                 }
             });
             line("Codex turn ended. Project files remain in your local folder.");
@@ -1518,11 +1625,18 @@ extern "C" fn action(_: Obj, _: Sel, sender: Obj) {
         STAGE => stage(),
         WORKSPACE => open_workspace(),
         OPEN_CODEX => open_codex(),
+        OPEN_ASK => open_ask(),
+        SEND_ASK => send_ask_prompt(),
+        CLOSE_ASK => { screen(|view| {
+            if let Some(chat) = &view.ask_chat {
+                unsafe { send!(chat.panel.window as Obj, "orderOut:", (std::ptr::null_mut()): Obj => ()); }
+            }
+        }); }
         INSTALL_CODEX => install_codex(),
         SEND_CODEX => send_coding_prompt(),
         CLOSE_CODEX => { screen(|view| {
             if let Some(chat) = &view.codex_chat {
-                unsafe { send!(chat.window as Obj, "orderOut:", (std::ptr::null_mut()): Obj => ()); }
+                unsafe { send!(chat.panel.window as Obj, "orderOut:", (std::ptr::null_mut()): Obj => ()); }
             }
         }); }
         STORE_TAB => choose_section(Section::Store),
@@ -1714,6 +1828,8 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
     let sign_out = resizing(button(side, target, "Sign out / switch account", SIGN_OUT,
                                   rect(15.0, 428.0, 199.0, 36.0)), 8);
     hide(sign_out as usize, true);
+    let ask_button = resizing(button(side, target, "Chat with TTA Auto", OPEN_ASK, rect(16.0, 382.0, 198.0, 31.0)), 8);
+    hide(ask_button as usize, true);
     resizing(label(side, "CODEX IN CLASSROOM", rect(20.0, 365.0, 183.0, 17.0), 11.0, true, BLUE), 8);
     let codex_button = resizing(button(side, target, "Codex access", OPEN_CODEX, rect(16.0, 319.0, 198.0, 34.0)), 8);
     let codex_caption = resizing(label(side, "", rect(20.0, 301.0, 200.0, 17.0), 11.5, false, MUTED), 8);
@@ -1779,7 +1895,7 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
         project_controls: [codex_button as usize, codex_caption as usize,
                            fallback_button as usize, project_button as usize, stage_button as usize],
         codex_button: codex_button as usize, codex_caption: codex_caption as usize,
-        codex_access: stock_codex::Access::SignedOut, codex_chat: None,
+        codex_access: stock_codex::Access::SignedOut, codex_chat: None, ask_button: ask_button as usize, ask_chat: None,
         setup_bar: setup_bar as usize, setup_count: setup_count as usize, setup_next: setup_next as usize,
         setup_checklist, install_codex: install_codex as usize,
         has_project: false, components_ready: crate::components::codex_cli_available(),
@@ -1862,10 +1978,10 @@ unsafe fn smoke_hidden() -> Result<(), String> {
                 stock_codex::CodingEvent::CommandFinished(0),
                 stock_codex::CodingEvent::Message("The booking UI now displays an empty-state message. All three tests passed.".into()),
             ] {
-                crate::onboarding_ui::append_coding_event(&mut chat.transcript, event);
+                crate::onboarding_ui::append_coding_event(&mut chat.panel.transcript, event);
             }
-            render_coding_log(chat);
-            capture_view(send!(chat.window as Obj, "contentView" => Obj), output)
+            render_conversation(&chat.panel);
+            capture_view(send!(chat.panel.window as Obj, "contentView" => Obj), output)
         }).ok_or("No AppKit screen.")?;
     }
 
@@ -1910,7 +2026,7 @@ unsafe fn smoke_hidden() -> Result<(), String> {
         return Err("The initial Store selection did not show Codex.".into());
     }
     let controls = screen(|view| {
-        let expected = if staff_preview { "Open Codex with TTA AI" } else { "Codex access" };
+        let expected = if staff_preview { "Open Codex with TTA Auto" } else { "Codex access" };
         let title = send!(view.codex_button as Obj, "title" => Obj);
         send!(title, "isEqualToString:", (string(expected)): Obj => bool)
     });

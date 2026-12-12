@@ -469,8 +469,6 @@ struct AskChat {
     turn: u64,
     /// Set once the conversation is saved to the history.
     id: Option<String>,
-    /// A hosted model alias chosen in Chat; None uses the account's default route.
-    model: Option<String>,
     /// Text files attached to the next question: (name, contents).
     files: Vec<(String, String)>,
 }
@@ -921,7 +919,7 @@ impl Window {
         };
         if !self.ask.consented {
             // The web interface asks first and sends chat-consent before the question.
-            self.status(hwnd, "Confirm the TTA AI notice to send your question.");
+            self.status(hwnd, "Confirm the TTA Auto notice to send your question.");
             return;
         }
         let history = self.ask.messages.iter()
@@ -938,15 +936,10 @@ impl Window {
         let (turn, tx, staff) = (self.ask.turn, self.sender.clone(), device.role() == Role::Staff);
         let name = self.profile.as_ref().and_then(|profile| profile.display_name.clone());
         let context = crate::chat_context::build(name.as_deref(), staff, self.usage.as_ref());
-        let model = self.ask.model.clone().filter(|alias| self.hosted_models.contains(alias));
         thread::spawn(move || {
-            let result = match model {
-                Some(alias) => crate::hosted_chat::ask(&device, &project.id, &alias, &history, &prompt, &context)
-                    .map(|text| { let _ = tx.send(Event::ChatDelta(turn, text)); }),
-                None => crate::stock_codex::chat_turn(&device, &project.id, &history, &prompt, staff, &context, |text| {
-                    let _ = tx.send(Event::ChatDelta(turn, text.to_owned()));
-                }),
-            };
+            let result = crate::stock_codex::chat_turn(&device, &project.id, &history, &prompt, staff, &context, |text| {
+                let _ = tx.send(Event::ChatDelta(turn, text.to_owned()));
+            });
             let _ = tx.send(Event::ChatFinished(turn, result));
         });
     }
@@ -1032,7 +1025,7 @@ impl Window {
         let saved = self.recent_for(&device).chats.iter().find(|chat| chat.id == id).cloned();
         if let Some(chat) = saved {
             self.ask = AskChat { messages: chat.messages, consented: self.ask.consented, turn: self.ask.turn + 1,
-                id: Some(chat.id), model: self.ask.model.clone(), ..AskChat::default() };
+                id: Some(chat.id), ..AskChat::default() };
         }
     }
 
@@ -1048,7 +1041,7 @@ impl Window {
     /// Reopens a saved Codex conversation so the next message continues it.
     fn open_saved_code(&mut self, hwnd: Handle, id: &str) {
         if self.codex_open || self.editor_open || self.installing_components { return; }
-        if !self.codex_consented { self.status(hwnd, "Confirm the TTA AI notice to continue this project."); return; }
+        if !self.codex_consented { self.status(hwnd, "Confirm the TTA Auto notice to continue this project."); return; }
         let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
         let (Some(project), Some(folder)) = (self.selected_project(hwnd), self.selected_folder(hwnd)) else {
             self.status(hwnd, "Choose your project folder first: Setup & repair.");
@@ -1168,11 +1161,10 @@ impl Window {
                 wide("Private local Qwen").as_ptr() as isize,
             );
             for alias in &self.hosted_models {
-                SendMessageW(combo, 0x0143, 0, wide(alias).as_ptr() as isize);
+                SendMessageW(combo, 0x0143, 0, wide(if alias == coding::AUTO { coding::AUTO_LABEL } else { alias }).as_ptr() as isize);
             }
-            let auto = self.hosted_models.iter().position(|alias| alias == coding::GATEWAY)
-            .or_else(|| self.hosted_models.iter().position(|alias| alias == "Auto")).map_or(0, |index| index + 1);
-            SendMessageW(combo, 0x014e, auto, 0);
+            // A hosted launch is an explicit session opt-in. Never replace the private selection.
+            SendMessageW(combo, 0x014e, 0, 0);
         }
     }
     fn load_models(&mut self, hwnd: Handle) {
@@ -1197,7 +1189,7 @@ impl Window {
         self.redraw(hwnd);
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let result = coding::hosted_models(&device, &project.id);
+            let result = coding::opencode_auto_choices(&device, &project.id);
             let _ = tx.send(Event::ModelOptions(request, project.id, result));
         });
     }
@@ -1488,19 +1480,15 @@ Publisher
                     return;
                 }
             } else {
-                let prompt=format!("Allow {alias} to process this project’s prompts and selected tool outputs in a separate hosted session?");
+                let prompt = "Allow TTA Auto to send project prompts and relevant tool output to providers already approved for this workspace?";
                 if ask(hwnd, "Confirm hosted AI", &prompt, 0x124) != 6 {
                     return;
                 }
             }
             model = Some(alias.clone());
         }
-        // Consent applies only to this launch; the list goes back to the default (TTA AI).
-        let auto = self.hosted_models.iter().position(|alias| alias == coding::GATEWAY)
-            .or_else(|| self.hosted_models.iter().position(|alias| alias == "Auto")).map_or(0, |index| index + 1);
-        unsafe {
-            SendMessageW(ctrl(hwnd, ID_MODEL), 0x014e, auto, 0);
-        }
+        // Hosted consent applies only to this launch; a new session defaults to private.
+        unsafe { SendMessageW(ctrl(hwnd, ID_MODEL), 0x014e, 0, 0); }
         self.busy = true;
         self.status(
             hwnd,
@@ -1646,13 +1634,13 @@ Publisher
             return;
         }
         let disclosure = match device.role() {
-            Role::Staff => "Allow the scoped TTA gateway to send your prompts and relevant tool output to hosted Claude for this session? Project files are staged only when you explicitly choose to stage them.",
-            Role::Student => "Student Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
+            Role::Staff => "Allow TTA Auto to process prompts, relevant project excerpts and tool output? Staff coding may use approved hosted Claude. Staging always requires a separate action.",
+            Role::Student => "TTA Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
         };
         if !self.codex_consented {
             // The web interface shows its own notice and sends codex-consent first.
-            if self.web.is_some() || ask(hwnd, "Open Codex with TTA AI", disclosure, 0x124) != 6 {
-                self.status(hwnd, "Confirm the TTA AI notice to start Codex.");
+            if self.web.is_some() || ask(hwnd, "Open Codex with TTA Auto", disclosure, 0x124) != 6 {
+                self.status(hwnd, "Confirm the TTA Auto notice to start Codex.");
                 return;
             }
             self.codex_consented = true;
@@ -1761,7 +1749,7 @@ Publisher
         let projects = if approved { self.projects.iter().map(|project| &project.id).collect::<Vec<_>>() }
             else { Vec::new() };
         let models = if approved { ["Private local Qwen"].into_iter()
-            .chain(self.hosted_models.iter().map(String::as_str)).collect::<Vec<_>>() }
+            .chain(self.hosted_models.iter().map(|alias| if alias == coding::AUTO { coding::AUTO_LABEL } else { alias.as_str() })).collect::<Vec<_>>() }
             else { Vec::new() };
         let model_index = unsafe { SendMessageW(ctrl(hwnd, ID_MODEL), 0x0147, 0, 0) };
         let selected_model = usize::try_from(model_index).ok().and_then(|index| models.get(index));
@@ -1793,14 +1781,11 @@ Publisher
             "recent": if approved { self.recent_json(hwnd) } else { serde_json::json!(null) },
             "theme": match account { Some(device) => self.cached_account_theme(device), None => self.theme.clone() },
             "role": role.map(str::to_ascii_lowercase), "chatConsented": self.ask.consented, "codexConsented": self.codex_consented,
-            "hostedModel": role == Some("Staff"),
             "chat": if approved { Some(serde_json::json!({
                 "messages": self.ask.messages.iter().map(|(user, text)| serde_json::json!({"me": user, "text": text})).collect::<Vec<_>>(),
                 "partial": self.ask.partial, "running": self.ask.running,
-                "model": self.ask.model, "files": self.ask.files.iter().map(|(name, text)| serde_json::json!({"name": name, "size": text.len()})).collect::<Vec<_>>(),
+                "files": self.ask.files.iter().map(|(name, text)| serde_json::json!({"name": name, "size": text.len()})).collect::<Vec<_>>(),
             })) } else { None },
-            "chatModels": if approved && self.model_project.is_some() && self.model_project == selected.as_ref().map(|project| project.id.clone()) {
-                self.hosted_models.iter().filter(|alias| alias.as_str() != coding::GATEWAY).map(|alias| serde_json::json!({"alias": alias, "label": crate::hosted_chat::label(alias)})).collect::<Vec<_>>() } else { Vec::new() },
             "changes": if approved { serde_json::json!({"files": self.code_changes,
                 "canUndo": self.code_snapshot.as_ref().is_some_and(|snapshot| snapshot.can_undo())}) } else { serde_json::json!(null) },
             "attached": {"files": self.code_attached, "counter": self.attach_counter},
@@ -1889,7 +1874,8 @@ Publisher
                     let index = if alias == "Private local Qwen" {
                         Some(0)
                     } else {
-                        self.hosted_models.iter().position(|model| *model == alias).map(|index| index + 1)
+                        let alias = if alias == coding::AUTO_LABEL { coding::AUTO } else { &alias };
+                        self.hosted_models.iter().position(|model| model == alias).map(|index| index + 1)
                     };
                     if let Some(index) = index { unsafe { SendMessageW(ctrl(hwnd, ID_MODEL), 0x014e, index, 0); } }
                 }
@@ -1905,18 +1891,12 @@ Publisher
                 OpenChat(id) => self.open_saved_chat(&id),
                 ForgetChat(id) if !self.ask.running => self.forget_chat(&id),
                 OpenCodeSession(id) => self.open_saved_code(hwnd, &id),
-                ChatClear if !self.ask.running => self.ask = AskChat { turn: self.ask.turn + 1, consented: self.ask.consented,
-                    model: self.ask.model.clone(), ..AskChat::default() },
-                ChatModel(alias) => {
-                    self.ask.model = (!alias.is_empty() && alias != coding::GATEWAY && self.hosted_models.contains(&alias)).then_some(alias);
-                    let name = self.ask.model.as_deref().map_or_else(|| "the default TTA model".to_owned(), crate::hosted_chat::label);
-                    self.status(hwnd, &format!("Chat now uses {name}."));
-                }
+                ChatClear if !self.ask.running => self.ask = AskChat { turn: self.ask.turn + 1,
+                    consented: self.ask.consented, ..AskChat::default() },
                 ChatStop if self.ask.running => {
                     // Later events for this turn are ignored; what arrived so far is kept.
                     self.ask.turn += 1;
                     self.ask.running = false;
-                    crate::stock_codex::stop_chat();
                     let answer = std::mem::take(&mut self.ask.partial);
                     self.ask.messages.push((false, if answer.trim().is_empty() { "*(You stopped this answer. Click Retry to ask again.)*".into() }
                         else { format!("{answer}\n\n*(Stopped.)*") }));
@@ -2003,13 +1983,14 @@ Publisher
                     _ => self.status(hwnd, "Own API keys are available to signed-in staff only."),
                 },
                 OwnKeyRemove(name) => match crate::own_keys::Provider::parse(&name).map(crate::own_keys::remove) {
-                    Some(Ok(())) => { self.status(hwnd, "Key removed from this PC. Code uses the TTA allowance."); self.web_render(hwnd); }
+                    Some(Ok(())) => { self.codex_consented = false; self.status(hwnd, "Key removed from this PC. Code uses the TTA allowance."); self.web_render(hwnd); }
                     Some(Err(error)) => self.status(hwnd, &error),
                     None => {}
                 },
-                OwnKeyUse(name) if self.device.as_ref().is_some_and(|device| device.role() == Role::Staff) => {
+                OwnKeyUse(name) if !self.codex_open && self.device.as_ref().is_some_and(|device| device.role() == Role::Staff) => {
                     match crate::own_keys::choose(&name) {
                         Ok(()) => {
+                            self.codex_consented = false;
                             self.status(hwnd, if name == "tta" { "Code now uses the TTA allowance." } else { "Code now uses your own API key." });
                             self.web_render(hwnd);
                         }
@@ -2325,6 +2306,7 @@ Publisher
                 Event::ReportSent(Ok(id)) => self.status(hwnd, &format!("Report sent to the TTA team (reference {id}). Thank you.")),
                 Event::ReportSent(Err(error)) => self.status(hwnd, &error),
                 Event::OwnKeySaved(label, Ok(model)) => {
+                    self.codex_consented = false;
                     self.status(hwnd, &format!("Your {label} key works. Code now uses it with {model}; charges go to your own {label} account."));
                     self.web_render(hwnd);
                 }
@@ -2381,18 +2363,11 @@ Publisher
                     self.loading_models = false;
                     if self.model_project.as_deref() == Some(id.as_str()) {
                         match result {
-                            Ok(mut aliases)=>{
-                                // TTA AI (the Code page's route) builds far better than the short inference
-                                // route, but the gateway refuses OpenCode's tools there (502 "Provider usage is
-                                // unverified"), so it is offered only once TTA enables it (coding::gateway_enabled).
-                                aliases.retain(|alias| alias != coding::GATEWAY);
-                                if coding::gateway_enabled() { aliases.insert(0, coding::GATEWAY.to_owned()); }
-                                let info=if aliases.first().is_some_and(|alias| alias == coding::GATEWAY) {"TTA AI is selected: the same AI as the Code page, on the school allowance."}
-                                    else if aliases.is_empty() {"Private local Qwen is available for this workspace."}
-                                    else if aliases.iter().any(|alias| alias == "Auto") {"Auto is selected: TTA picks the best approved model for each request."}
-                                    else {"Private local Qwen is selected. Approved hosted models are optional."};
-                                self.set_models(hwnd,aliases);
-                                self.status(hwnd,info);
+                            Ok(aliases) => {
+                                let info = if aliases.is_empty() { "Private local Qwen is available for this workspace." }
+                                    else { "Private local Qwen is selected. Choose TTA Auto to use approved school AI in OpenCode." };
+                                self.set_models(hwnd, aliases);
+                                self.status(hwnd, info);
                             }
                             Err(_)=>self.status(hwnd,"Hosted choices could not be verified. You can try the private local model."),
                         }
@@ -2658,7 +2633,7 @@ fn populate(hwnd: Handle) {
     child(hwnd, "STATIC", "Search apps", 1008, 259, 246, 88, 24, 0);
     child(hwnd, "EDIT", "", ID_SEARCH, 350, 243, 329, 29, WS_TABSTOP | 0x00800000 | 0x80);
     child(hwnd, "STATIC", "", 1009, 24, 283, 450, 25, 0);
-    child(hwnd, "BUTTON", "Open Codex with TTA AI", ID_CODEX_ACCESS, 695, 275, 179, 28, WS_TABSTOP);
+    child(hwnd, "BUTTON", "Open Codex with TTA Auto", ID_CODEX_ACCESS, 695, 275, 179, 28, WS_TABSTOP);
     child(hwnd, "BUTTON", "Install / update Codex CLI", ID_INSTALL_CODEX, 462, 610, 274, 28, WS_TABSTOP);
     child(hwnd, "msctls_progress32", "", ID_SETUP_BAR, 25, 640, 205, 12, 0);
     child(hwnd, "STATIC", "", ID_SETUP_COUNT, 246, 640, 620, 18, 0);

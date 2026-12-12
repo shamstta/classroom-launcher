@@ -220,6 +220,9 @@ fn portal(path: &str, data: Option<Value>, token: Option<&str>, idempotency: Opt
     let url = format!("{ORIGIN}{path}");
     let mut request = if data.is_some() { agent.post(&url) } else { agent.get(&url) };
     request = request.set("Accept", "application/json");
+    if path == "/ct183/claude-codex/v1/session/exchange" {
+        request = request.set("X-TTA-Codex-Policy", "auto");
+    }
     if let Some(value) = token {
         request = request.set("Authorization", &format!("Bearer {value}"));
     }

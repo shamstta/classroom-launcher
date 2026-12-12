@@ -28,8 +28,6 @@ pub(super) enum Command {
     Setup,
     ChatPrompt(String),
     ChatClear,
-    /// "" for the account's default Chat route, otherwise a hosted model alias.
-    ChatModel(String),
     ChatStop,
     ChatRetry,
     ChatEdit,

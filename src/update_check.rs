@@ -1,8 +1,8 @@
 //! Looks for a newer portal release on GitHub, at most once a day.
 
 // Portal releases are published as prereleases, which /releases/latest leaves out.
-const RELEASES: &str = "https://api.github.com/repos/remote-cpu/classroom-launcher/releases?per_page=10";
-pub const RELEASE_PAGE: &str = "https://github.com/remote-cpu/classroom-launcher/releases/latest";
+const RELEASES: &str = "https://api.github.com/repos/shamstta/classroom-launcher/releases?per_page=10";
+pub const RELEASE_PAGE: &str = "https://github.com/shamstta/classroom-launcher/releases";
 
 /// Numeric version parts, ignoring a leading "v".
 fn parts(version: &str) -> Vec<u64> {
@@ -13,7 +13,7 @@ pub fn newer(candidate: &str, current: &str) -> bool { parts(candidate) > parts(
 
 /// The newer version and its page, or None when this one is current or GitHub can't be reached.
 pub fn check() -> Option<(String, String)> {
-    let stamp = crate::diagnostics::folder().map(|folder| folder.join("update-check.txt"));
+    let stamp = crate::diagnostics::folder().map(|folder| folder.join("update-check-shamstta.txt"));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     if let Some(text) = stamp.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
         let mut lines = text.lines();
@@ -36,7 +36,7 @@ pub fn check() -> Option<(String, String)> {
         .max_by(|a, b| parts(a["tag_name"].as_str().unwrap_or("0")).cmp(&parts(b["tag_name"].as_str().unwrap_or("0"))))?
         .clone();
     let version = value["tag_name"].as_str()?.trim_start_matches('v').to_owned();
-    let page = value["html_url"].as_str().filter(|url| url.starts_with("https://github.com/")).unwrap_or(RELEASE_PAGE).to_owned();
+    let page = value["html_url"].as_str().filter(|url| url.starts_with("https://github.com/shamstta/classroom-launcher/releases/tag/")).unwrap_or(RELEASE_PAGE).to_owned();
     if let Some(path) = stamp { let _ = std::fs::write(path, format!("{now}\n{version}\n{page}\n")); }
     crate::diagnostics::log(&format!("Update check: latest release {version}"));
     newer(&version, env!("CARGO_PKG_VERSION")).then_some((version, page))

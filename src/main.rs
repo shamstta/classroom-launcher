@@ -22,7 +22,6 @@ mod onboarding_ui;
 mod own_keys;
 mod projects;
 mod chat_context;
-mod hosted_chat;
 mod changes;
 mod update_check;
 #[cfg(target_os = "windows")]

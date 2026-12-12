@@ -109,8 +109,8 @@
         <h1 id="home-title">Welcome back</h1>
         <p class="page-sub" id="home-sub">Pick up where you left off.</p>
         <form class="home-ask" id="home-ask">
-          <label for="home-ask-input" class="sr-only">Ask TTA AI</label>
-          <input id="home-ask-input" type="text" maxlength="8000" autocomplete="off" placeholder="Ask TTA AI anything…">
+          <label for="home-ask-input" class="sr-only">Ask TTA Auto</label>
+          <input id="home-ask-input" type="text" maxlength="8000" autocomplete="off" placeholder="Ask TTA Auto anything…">
           <button type="submit" class="primary" id="home-ask-send">Ask</button>
         </form>
         <div class="suggestions home-ideas" id="home-ideas"></div>
@@ -160,15 +160,13 @@
    </aside>
    <div class="chat-main">
     <div class="card code-head">
-      <div class="where"><strong id="chat-title">Ask TTA AI</strong><span class="small muted">Questions, explanations and hints. TTA AI can’t see your files — use Code for project work.</span>
-        <span class="small muted adv-only" id="chat-model"></span></div>
-      <label class="model-pick not-simple" title="Which AI answers in Chat"><span class="sr-only">Chat model</span><select id="chat-model-select"></select></label>
+      <div class="where"><strong id="chat-title">Ask TTA Auto</strong><span class="small muted">Questions, explanations and hints. Chat sees only the files you attach. Use Code to work in your project folder.</span></div>
       <button type="button" data-command="chat-clear" class="narrow-only">New chat</button>
     </div>
-    <section class="card chat" aria-label="Ask TTA AI">
+    <section class="card chat" aria-label="Ask TTA Auto">
       <div class="transcript" id="chat-log" role="log" aria-live="polite" tabindex="0"></div>
       <form class="composer" id="chat-form">
-        <label for="chat-prompt" class="sr-only">Ask TTA AI</label>
+        <label for="chat-prompt" class="sr-only">Ask TTA Auto</label>
         <div class="attached" id="chat-files" hidden></div>
         <textarea id="chat-prompt" rows="2" maxlength="8000" placeholder="Ask a question…" required></textarea>
         <div class="composer-actions">
@@ -210,7 +208,7 @@
         <div class="composer-meta">
           <p class="hint" id="composer-hint">Press Enter to send, Shift+Enter for a new line. Files stay in your project folder.</p>
           <p class="hint allowance" id="allowance" hidden></p>
-          <label class="model-pick code-model not-simple" id="code-model-row" hidden>AI for Code: <select id="code-model-select"></select></label>
+          <label class="model-pick code-model" id="code-model-row" hidden>AI for Code: <select id="code-model-select"></select></label>
         </div>
       </form>
     </section>

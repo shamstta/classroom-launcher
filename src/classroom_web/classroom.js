@@ -235,32 +235,24 @@
   let consentAction = null;
   let consentReturn = null;
   function askConsent(kind, then) {
-    const chatPick = (state?.chatModels || []).find(item => item.alias === state?.chat?.model);
-    const model = kind === "chat" && chatPick ? chatPick.label : state?.hostedModel ? "hosted Claude" : "TTA Auto";
-    if (kind === "hosted") {
-      byId("consent-title").textContent = "Open OpenCode with " + state.selectedModel;
-      byId("consent-text").textContent = state.selectedModel === "TTA AI"
-        ? "TTA AI is the same AI as the Code page. Your prompts, project files you open and tool output go to it through the TTA gateway."
-        : state.selectedModel === "Auto"
-        ? "Auto lets TTA choose the best approved AI model for each request. Your prompts and selected tool output go to that model through the TTA gateway."
-        : "Your prompts and selected tool output go to " + state.selectedModel + " through the TTA gateway.";
-      const points = ["This applies to this OpenCode session only.", "Requests count toward your project’s AI allowance."];
-      if ((state.models || []).includes("Private local Qwen")) points.push("Choose “Private local Qwen” to keep everything on the private model.");
-      byId("consent-points").replaceChildren(...points.map(point => element("li", point)));
-      consentAction = then;
-      consentReturn = document.activeElement;
-      byId("consent").hidden = false;
-      byId("consent-yes").focus();
-      return;
-    }
     const chat = kind === "chat";
-    byId("consent-title").textContent = chat ? "Before you ask TTA AI" : "Before Codex starts";
-    byId("consent-text").textContent = chat
-      ? "Your questions and this conversation go to " + model + " through the TTA gateway, under your approved project."
-      : "Codex works on this PC in your project folder. Your requests and relevant command output go to " + model + " through the TTA gateway.";
+    const editor = kind === "hosted";
+    const own = !chat && !editor && ["openai", "anthropic"].includes(state.ownKeys?.use);
+    const model = own ? (state.ownKeys.use === "openai" ? "your OpenAI key" : "your Claude key") : "TTA Auto";
+    const transport = state.role === "staff"
+      ? "TTA Auto can use the school’s private model or approved hosted Claude."
+      : "TTA Auto uses the school’s private model. DeepSeek can receive the new request only when it is already approved and enabled for this project.";
+    byId("consent-title").textContent = chat ? "Before you ask TTA Auto" : editor ? "Open OpenCode with TTA Auto" : "Before Codex starts";
+    byId("consent-text").textContent = own
+      ? "This coding conversation, relevant project excerpts and tool output may go directly to the provider for " + model + ". Your key pays for those requests."
+      : chat ? "Your question, conversation and any attachments you choose go through the TTA gateway. " + transport
+      : editor ? "OpenCode sends prompts, relevant project excerpts and tool output through the TTA gateway. TTA Auto may use external providers already approved for this workspace."
+      : "Your prompt, relevant project excerpts and tool output go through the TTA gateway. " + transport;
     const points = chat
-      ? ["TTA AI can’t see or change your files.", "Each question counts toward your project’s AI allowance.", "Don’t share passwords or personal details."]
-      : ["Codex reads and edits files only in your project folder.", "Each request counts toward your project’s AI allowance.", "Files go online only when you choose “Send folder to preview”."];
+      ? ["Chat can’t edit your files. Send attachments only when you want them included.", "Don’t share passwords or personal details."]
+      : ["Only the selected project folder is in scope.", "Publishing to the preview server is a separate action."];
+    if (!own) points.push("Requests count toward your project’s AI allowance.");
+    if (editor) points.push("Choose “Private local Qwen” to keep model requests on the private route.");
     byId("consent-points").replaceChildren(...points.map(point => element("li", point)));
     consentAction = then;
     consentReturn = document.activeElement;
@@ -347,20 +339,6 @@
     const sendable = Boolean(state.controls?.["chat-prompt"]);
     byId("chat-prompt").disabled = byId("chat-send").disabled = !sendable;
     renderChatSide();
-    const defaultModel = state.hostedModel ? "Claude Haiku (TTA)" : "TTA Auto";
-    const models = state.chatModels || [];
-    const picked = models.find(item => item.alias === chat.model);
-    byId("chat-model").textContent = "Model: " + (picked ? picked.label : defaultModel) + " · knows today’s date, time and your allowance";
-    const select = byId("chat-model-select");
-    const optionsKey = JSON.stringify([defaultModel, models]);
-    if (select.dataset.key !== optionsKey) {
-      select.dataset.key = optionsKey;
-      select.replaceChildren(new Option(defaultModel + " · default", ""), ...models.filter(item => item.alias !== "Auto" || !state.hostedModel)
-        .map(item => new Option(item.label + " (TTA)", item.alias)));
-    }
-    select.value = picked ? picked.alias : "";
-    select.disabled = chat.running || !models.length;
-    select.parentElement.hidden = !models.length;
     byId("chat-send").hidden = chat.running;
     byId("chat-stop").hidden = !chat.running;
     const files = chat.files || [];
@@ -727,15 +705,14 @@
     const keys = state?.ownKeys;
     const row = byId("code-model-row");
     const saved = keys ? ["openai", "anthropic"].filter(name => keys[name]?.saved) : [];
-    row.hidden = !keys || !saved.length;
-    if (row.hidden) return;
     const select = byId("code-model-select");
-    const items = [["tta", "TTA AI (Claude Haiku, school allowance)"],
+    const items = [["tta", "TTA Auto"],
       ...saved.map(name => [name, (name === "openai" ? "My OpenAI key" : "My Claude key") + (keys[name].model ? " · " + keys[name].model : "")])];
     const key = JSON.stringify(items);
     if (select.dataset.key !== key) { select.dataset.key = key; select.replaceChildren(...items.map(([value, text]) => new Option(text, value))); }
-    select.value = keys.use || "tta";
-    select.disabled = Boolean(state.codex?.running);
+    select.value = keys?.use || "tta";
+    row.hidden = false;
+    select.disabled = !saved.length || Boolean(state.codex?.running);
   }
   // What the assistant changed in the folder during the last request.
   function renderChanges() {
@@ -1172,7 +1149,6 @@
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); byId("codex-form").requestSubmit(); }
   });
   byId("toast-close").addEventListener("click", () => toast(""));
-  byId("chat-model-select").addEventListener("change", event => { if (event.isTrusted) send("chat-model", event.target.value); });
   byId("code-model-select").addEventListener("change", event => { if (event.isTrusted) send("own-key-use", event.target.value); });
   byId("chat-form").addEventListener("submit", event => {
     event.preventDefault();

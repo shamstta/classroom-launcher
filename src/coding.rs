@@ -24,12 +24,12 @@ const MODEL: &str = "staff-local";
 /// The OpenCode model option that uses the same TTA route as the portal's Code page:
 /// long prompts, long replies and real tool calls, instead of the short `inference` route.
 pub const GATEWAY: &str = "TTA AI";
+pub const AUTO: &str = "Auto";
+pub const AUTO_LABEL: &str = "TTA Auto";
 
-/// Whether OpenCode offers the TTA AI route. Off: the gateway refuses OpenCode's tools on
-/// the Code route (502 "Provider usage is unverified"). Set TTA_OPENCODE_GATEWAY=1 to try it
-/// once TTA allows them.
-pub fn gateway_enabled() -> bool {
-    std::env::var("TTA_OPENCODE_GATEWAY").is_ok_and(|value| value == "1")
+/// OpenCode's existing Auto contract has separate provider approvals from Codex.
+pub fn opencode_auto_choices(device: &NativeDevice, id: &str) -> Result<Vec<String>, String> {
+    Ok(hosted_models(device, id)?.into_iter().filter(|alias| alias == AUTO).collect())
 }
 
 /// Instructions for OpenCode steps on the TTA AI route.
@@ -49,6 +49,12 @@ const MAX_REQUEST: u64 = 524_288;
 pub struct Project {
     pub id: String,
     pub permissions: BTreeSet<String>,
+}
+
+impl Project {
+    pub fn permits_inference(&self) -> bool {
+        self.permissions.contains("read") && self.permissions.contains("infer")
+    }
 }
 
 pub(crate) fn valid_project(id: &str) -> bool {
@@ -218,7 +224,7 @@ fn conversation_title(body: &Value) -> String {
 fn model_label(model: &str) -> String {
     match model {
         MODEL => "TTA Project · Private Local".into(),
-        "Auto" => "TTA Project Auto".into(),
+        AUTO => AUTO_LABEL.into(),
         GATEWAY => "TTA AI (same as Code)".into(),
         other => format!("TTA Project {other}"),
     }
