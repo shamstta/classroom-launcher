@@ -35,7 +35,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "Student Chat answers simple greetings on this device. If Chat needs you to wait, it keeps your question and shows when you can send it again.";
+pub const CHANGELOG: &str = "On Windows, copy individual code blocks from Chat and Code. Classroom gives clearer guidance when an answer or its usage could not be confirmed.";
 
 fn main() {
     #[cfg(any(target_os = "windows", target_os = "macos"))]

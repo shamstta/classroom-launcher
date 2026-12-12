@@ -263,14 +263,26 @@ To raise the allowance, ask the TTA AI administrator.".to_owned()
     })
 }
 
+const UNCONFIRMED_GATEWAY: &str =
+    "TTA AI could not confirm this request. The outcome and any charge are unknown. Check Usage and any local project changes before deciding whether to send a new request. If the outcome is still unclear, report the problem.";
+const GATEWAY_TIMEOUT: &str =
+    "TTA AI could not confirm this request because the gateway timed out. The outcome and any charge are unknown. Check Usage and any local project changes before deciding whether to send a new request. If the outcome is still unclear, report the problem.";
+const HELD_USAGE: &str =
+    "TTA AI could not confirm this request. The provider usage is unverified and the reservation remains held. Check Usage for any update and report the problem if it remains unresolved. Avoid sending the same request again while it is unresolved.";
+const HELD_TIMEOUT: &str =
+    "TTA AI could not confirm this request because the provider took too long. The reservation remains held pending verification. Check Usage for any update and report the problem if it remains unresolved. Avoid sending the same request again while it is unresolved.";
+
 /// Match bounded, published gateway messages rather than echoing backend failures.
 fn known_gateway_failure(status: u16, reason: &str) -> Option<&'static str> {
     match (status, reason) {
-        (502, "Claude took too long to reply. No retry was sent. The reservation remains held pending verification.") =>
-            Some("Claude took too long to reply. No retry was sent. The reservation remains held pending verification."),
-        (502, "Claude did not return a verifiable result. The reservation remains held." |
-              "Provider usage is unverified. The reservation remains held.") =>
-            Some("The provider result could not be verified. The reservation remains held."),
+        (502 | 503 | 504, "Claude took too long to reply. No retry was sent. The reservation remains held pending verification.") =>
+            Some(HELD_TIMEOUT),
+        (502 | 503 | 504, "Claude did not return a verifiable result. The reservation remains held." |
+              "Hosted generation was interrupted. The reservation remains held." |
+              "Provider usage is unverified. The reservation remains held." |
+              "Hosted usage could not be verified. The reservation remains held and nothing was retried." |
+              "Usage is unverified. The reservation remains held. Nothing was retried.") =>
+            Some(HELD_USAGE),
         (503, "Private Qwen is unavailable for this project." | "The private model is unavailable." |
               "Private Qwen is unavailable. No hosted request was sent.") =>
             Some("The private model is unavailable. No hosted request was sent."),
@@ -653,12 +665,17 @@ mod platform {
             if let Some(message) = allowance_failure(status, &reason) {
                 return message;
             }
+            if let Some(message) = known_gateway_failure(status, &reason) {
+                return message.into();
+            }
             match status {
                 401 => "Classroom sign-in or project approval expired. Sign in again before sending another request.",
                 403 => "This model or project is no longer approved for your account.",
                 413 => "The gateway limit was reached. Start a shorter conversation and keep the existing local edits.",
                 429 => "Classroom is busy or reached its current allowance. No automatic retry was sent.",
-                502 | 503 => "The Classroom gateway could not complete the request. No automatic retry was sent.",
+                502 => UNCONFIRMED_GATEWAY,
+                504 => GATEWAY_TIMEOUT,
+                503 => "The Classroom gateway could not complete the request. No automatic retry was sent.",
                 400 => "The Classroom gateway rejected this request. No automatic retry was sent.",
                 _ => "Codex did not complete this turn. Check local edits and tests before trying again.",
             }.into()
@@ -671,7 +688,7 @@ mod platform {
             }
             matches!(
                 self.status.load(std::sync::atomic::Ordering::Relaxed),
-                400 | 401 | 403 | 413 | 429 | 502 | 503
+                400 | 401 | 403 | 413 | 429 | 502 | 503 | 504
             )
         }
 
@@ -1234,7 +1251,7 @@ mod platform {
                 .set("Accept", "text/event-stream")
                 .set("Idempotency-Key", &submission),
             Some(body.as_bytes()),
-        )?;
+        ).map_err(|_| UNCONFIRMED_GATEWAY)?;
         let status = response.status();
         gateway.status.store(status, std::sync::atomic::Ordering::Relaxed);
         let stream = response.header("Content-Type").is_some_and(|kind| kind.starts_with("text/event-stream"));
@@ -1405,6 +1422,8 @@ mod platform {
             409 => "This request was already accepted or is still running. No retry was sent.",
             413 => "This conversation is too long. Start a new chat.",
             429 => "TTA AI is busy or your allowance is used up. No automatic retry was sent.",
+            502 => UNCONFIRMED_GATEWAY,
+            504 => GATEWAY_TIMEOUT,
             _ => "TTA AI could not answer right now. No automatic retry was sent.",
         }.into()
     }
@@ -1453,7 +1472,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
         use std::io::BufRead;
         let mut received = 0usize;
         for line in std::io::BufReader::new(reader.take(4 * 1024 * 1024)).lines() {
-            let line = line.map_err(|_| "The TTA AI answer was interrupted.".to_owned())?;
+            let line = line.map_err(|_| UNCONFIRMED_GATEWAY.to_owned())?;
             let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue; };
             let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else { continue; };
             match event["type"].as_str().unwrap_or_default() {
@@ -1467,10 +1486,10 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                 "response.failed" | "response.incomplete" | "error" => {
                     let message = event["response"]["error"]["message"].as_str()
                         .or_else(|| event["message"].as_str())
-                        .or_else(|| event["error"]["message"].as_str())
-                        .map(clean);
+                        .or_else(|| event["error"]["message"].as_str());
                     return Err(match message {
-                        Some(message) => format!("TTA AI stopped: {message}"),
+                        Some(message) => known_gateway_failure(502, message).map(str::to_owned)
+                            .unwrap_or_else(|| format!("TTA AI stopped: {}", clean(message))),
                         None => "TTA AI stopped before finishing the answer.".into(),
                     });
                 }
@@ -1799,6 +1818,11 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                     stderr.chars().rev().take(6000).collect::<Vec<_>>().into_iter().rev().collect::<String>(),
                 ));
                 if gateway.failed_upstream() {
+                    let status = gateway.status.load(std::sync::atomic::Ordering::Relaxed);
+                    if gateway.own().is_none() && (matches!(status, 502 | 504)
+                        || message == HELD_USAGE || message == HELD_TIMEOUT) {
+                        return Err(message);
+                    }
                     if let Some(detail) = gateway_failure(&message, reported.as_deref()) {
                         return Err(detail);
                     }
@@ -2430,7 +2454,22 @@ data: {\"type\":\"response.output_text.delta\",\"delta\":\"repeats.\"}\n\ndata: 
         assert!(detail.contains("“Provider usage is unverified. The reservation remains held.”"), "{detail}");
         assert!(!detail.contains("smaller piece") && !detail.contains("127.0.0.1"), "{detail}");
         let timed_out = "Claude took too long to reply. No retry was sent. The reservation remains held pending verification.";
-        assert_eq!(known_gateway_failure(502, timed_out), Some(timed_out));
+        assert_eq!(known_gateway_failure(502, timed_out), Some(HELD_TIMEOUT));
+        for reason in [
+            "Provider usage is unverified. The reservation remains held.",
+            "Hosted usage could not be verified. The reservation remains held and nothing was retried.",
+            "Usage is unverified. The reservation remains held. Nothing was retried.",
+            "Hosted generation was interrupted. The reservation remains held.",
+        ] {
+            for status in [502, 503, 504] {
+                assert_eq!(known_gateway_failure(status, reason), Some(HELD_USAGE));
+            }
+        }
+        let held = r#"data: {"type":"response.failed","response":{"error":{"message":"Hosted generation was interrupted. The reservation remains held."}}}"#;
+        assert_eq!(platform::read_chat_stream(held.as_bytes(), &mut |_: &str| {}).unwrap_err(), HELD_USAGE);
+        assert!(!HELD_USAGE.contains("token") && HELD_USAGE.contains("Avoid sending the same request"));
+        assert_eq!(known_gateway_failure(503, "Service Unavailable"), None);
+        assert!(!UNCONFIRMED_GATEWAY.contains("held") && !GATEWAY_TIMEOUT.contains("held"));
         assert_eq!(known_gateway_failure(502, "Sensitive error not approved for display"), None);
         assert_eq!(actual_auto_route(Some("deepseek-v4-pro")), Some("deepseek-v4-pro"));
         assert_eq!(actual_auto_route(Some("unknown-provider")), None);

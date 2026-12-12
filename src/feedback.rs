@@ -10,8 +10,10 @@ use std::path::PathBuf;
 const KNOWN: &[(&str, &str, &str)] = &[
     ("allowance cannot reserve", "TTA AI allowance used up (429)",
         "Wait for the allowance to reset, then continue the same conversation. An administrator can raise the allowance on the TTA gateway."),
-    ("usage is unverified", "Reply cut off mid-edit by the gateway's ~1,000-token reply cap (502)",
-        "Press \u{201c}Continue in smaller steps\u{201d}. Raising the gateway's per-reply cap removes the cause."),
+    ("usage is unverified", "Provider usage could not be verified",
+        "Check Usage and local project changes. Avoid sending the same request again while its outcome is unresolved."),
+    ("usage could not be verified", "Provider usage could not be verified",
+        "Check Usage and local project changes. Avoid sending the same request again while its outcome is unresolved."),
     ("max_output_tokens", "Reply cut off by the gateway's reply cap",
         "Press \u{201c}Continue in smaller steps\u{201d}."),
     ("already admitted", "The gateway treated a request as a repeat (409)",
@@ -31,10 +33,10 @@ const KNOWN: &[(&str, &str, &str)] = &[
 /// The known problems whose signatures appear in `log`, most recent first, once each.
 pub(crate) fn diagnose(log: &str) -> Vec<(&'static str, &'static str)> {
     // Every request line records "max_output_tokens=null"; that is not a cut-off.
-    let log = &log.replace("max_output_tokens=null", "");
+    let log = log.replace("max_output_tokens=null", "").to_ascii_lowercase();
     let mut found: Vec<(usize, &'static str, &'static str)> = Vec::new();
     for (signature, name, fix) in KNOWN {
-        if let Some(at) = log.rfind(signature) {
+        if let Some(at) = log.rfind(&signature.to_ascii_lowercase()) {
             if !found.iter().any(|(_, known, _)| known == name) {
                 found.push((at, name, fix));
             }
@@ -168,6 +170,8 @@ mod tests {
         let found = diagnose(log);
         assert_eq!(found[0].0, "TTA AI allowance used up (429)");
         assert_eq!(found.len(), 3);
+        assert_eq!(found[2].0, "Provider usage could not be verified");
+        assert!(found[2].1.contains("Avoid sending the same request"));
         assert!(diagnose("all fine").is_empty());
         assert!(diagnose("POST responses: max_output_tokens=null, stream=true").is_empty());
     }

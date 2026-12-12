@@ -283,8 +283,10 @@ details.more select { max-width: 320px; }
 .md li::marker { color: var(--accent); font-weight: 700; }
 .md strong { font-weight: 700; }
 .md code { font-family: var(--font-mono); font-size: .88em; background: var(--inline-code); padding: 1px 6px; border-radius: 6px; }
-.md pre.md-code { background: var(--code-bg); color: var(--code-ink); padding: 12px 14px; border-radius: var(--radius-sm); overflow-x: auto; position: relative; }
-.md pre.md-code[data-lang]::before { content: attr(data-lang); position: absolute; top: 6px; right: 10px; font-size: .72rem; opacity: .6; text-transform: lowercase; }
+.md pre.md-code { background: var(--code-bg); color: var(--code-ink); padding: 12px 14px; border-radius: var(--radius-sm); overflow-x: auto; margin: 0; }
+.md-code-block { min-width: 0; }
+.md-code-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; font-size: .8rem; }
+.md-code-header .code-copy { padding: 3px 8px; white-space: nowrap; }
 .md pre.md-code code { background: none; padding: 0; font-size: .85rem; line-height: 1.5; white-space: pre; }
 .md .md-h { font-family: var(--font-display); font-size: 1.05rem; margin-top: 4px; }
 .md blockquote { border-left: 4px solid var(--accent); padding: 2px 12px; color: var(--muted); }

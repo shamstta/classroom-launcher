@@ -26,7 +26,7 @@ For a supported Mac app, Classroom can use an existing Homebrew installation. It
 
 ## Open a coding project
 
-### TTA Auto in Classroom 0.1.44
+### TTA Auto in Classroom 0.1.45
 
 1. Extract the archive for your device and open **TTA Classroom**. Choose **Continue with Google** and use your enrolled account. This Codex pilot uses a remembered private-device approval. On a shared computer, use the temporary Classroom session and your available OpenCode workspace.
 2. Choose **Install/update latest Codex CLI and required components** inside Classroom. Keep the window open while it downloads and verifies the official OpenAI tools. If setup stops, read the failed step and retry when its cause is resolved.

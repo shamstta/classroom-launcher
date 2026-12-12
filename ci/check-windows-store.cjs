@@ -197,6 +197,92 @@ async function studentChatChecks(page) {
   await render(signedOut);
   assert.equal(await composer.inputValue(), '');
 }
+async function answerChecks(page, role, view) {
+  const source = '  function example() {\n\nRunning a local command…\n\n\treturn 42;  \n  }\n';
+  const unsafe = '\t<img src=x onerror="window.fixtureInjected = true">\r\n  ```\r\n\r\n\t<style>body {display:none}</style>\r\n';
+  const answer = 'Surrounding explanation\n```javascript\n' + source + '```\n\n' +
+    '````html\r\n' + unsafe + '````\r\nClosing explanation.';
+  const question = 'Show two examples.';
+  const project = 'fixture-project';
+  const state = {
+    ...signedOut, signedIn: true, role: role.toLowerCase(), accountMode: role, accountName: 'Fixture User',
+    folder: 'Selected project', selectedProject: project, projects: [project],
+    chatConsented: true, chatMatchesProject: true, codexConsented: true,
+    ready: {tools: true, project: true, folder: true},
+    controls: {'chat-prompt': true, 'chat-retry': true, 'coding-prompt': true},
+    chat: {generation: 2, messages: [], partial: '', running: false},
+    codex: {folder: 'Selected project', output: '', running: false},
+  };
+  const setAnswer = (text, failure = false) => page.evaluate(data => window.renderClassroom(data), view === 'chat' ? {
+    ...state, chat: {...state.chat, messages: [{me: true, text: question}, {me: false, text: failure ? '⚠ ' + text : text}]},
+  } : {...state, codex: {...state.codex, output: 'You: ' + question + '\n\n' + text}});
+  await page.evaluate(data => window.renderClassroom(data), state);
+  await page.locator('.tabs [data-tab="' + view + '"]').click();
+  if (view === 'code') {
+    await page.locator('#codex-prompt').fill(question);
+    await page.locator('#codex-send').click();
+    assert.equal(await page.evaluate(() => fixtureMessages.at(-1).type), 'coding-prompt');
+  }
+  await page.evaluate(() => {
+    window.fixtureClipboard = [];
+    window.fixtureCopyMode = 'success';
+    Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+      writeText(text) {
+        if (fixtureCopyMode !== 'success') return Promise.reject(new Error('fixture: denied'));
+        fixtureClipboard.push(text);
+        return Promise.resolve();
+      },
+    }});
+    document.execCommand = command => {
+      if (command !== 'copy' || fixtureCopyMode !== 'fallback') return false;
+      const transfer = new DataTransfer();
+      const copied = !document.dispatchEvent(new ClipboardEvent('copy', {cancelable: true, clipboardData: transfer}));
+      if (copied) fixtureClipboard.push(transfer.getData('text/plain'));
+      return copied;
+    };
+  });
+  await setAnswer(answer);
+  const log = page.locator(view === 'chat' ? '#chat-log' : '#transcript');
+  const buttons = log.locator('.code-copy');
+  assert.equal(await buttons.count(), 2);
+  assert.equal(await log.locator('pre code').nth(0).textContent(), source);
+  assert.equal(await log.locator('pre code').nth(1).textContent(), unsafe);
+  assert.equal(await log.locator('img, style, .activity').count(), 0);
+  assert.equal(await page.evaluate(() => window.fixtureInjected), undefined);
+  await buttons.nth(0).click();
+  await buttons.nth(0).filter({hasText: 'Copied ✓'}).waitFor();
+  await buttons.nth(1).focus();
+  await page.keyboard.press('Enter');
+  await buttons.nth(1).filter({hasText: 'Copied ✓'}).waitFor();
+  await log.getByRole('button', {name: 'Copy', exact: true}).click();
+  assert.deepEqual(await page.evaluate(() => fixtureClipboard), [source, unsafe, answer]);
+  await page.evaluate(() => { fixtureCopyMode = 'fallback'; });
+  await buttons.nth(1).click();
+  assert.deepEqual(await page.evaluate(() => fixtureClipboard.at(-1)), unsafe);
+  await page.evaluate(() => { fixtureCopyMode = 'failed'; });
+  await buttons.nth(0).click();
+  await buttons.nth(0).filter({hasText: 'Copy failed'}).waitFor();
+  await buttons.nth(0).filter({hasText: 'Copy code'}).waitFor();
+  assert.equal(await page.evaluate(() => fixtureClipboard.length), 4);
+  await snapshot(page, 'windows-' + role.toLowerCase() + '-' + view + '-copy-code');
+
+  const submissions = () => page.evaluate(() => fixtureMessages.filter(message =>
+    ['chat-prompt', 'chat-retry', 'coding-prompt'].includes(message.type)).length);
+  const before = await submissions();
+  for (const text of [
+    'TTA AI could not confirm this request. The outcome and any charge are unknown. Check Usage.',
+    'TTA AI could not confirm this request because the gateway timed out. The outcome and any charge are unknown. Check Usage.',
+    'TTA AI could not confirm this request. The provider usage is unverified and the reservation remains held. Check Usage.',
+    'The Classroom gateway could not complete the request. (The gateway said: “Provider usage is unverified. The reservation remains held.”)',
+  ]) {
+    await setAnswer(text, true);
+    assert.match(await log.innerText(), /unknown|reservation remains held/i);
+    assert.equal(await log.getByRole('button', {name: /retry|send it again|continue in smaller steps/i}).count(), 0);
+    assert.equal(await log.getByRole('button', {name: view === 'code' ? /report this problem/i : /edit question/i}).count(), 1);
+  }
+  assert.equal(await submissions(), before);
+  await page.evaluate(data => window.renderClassroom(data), signedOut);
+}
 async function main() {
   if (output) fs.mkdirSync(output, {recursive: true});
   const browser = await chromium.launch({headless:true, executablePath:process.env.CHROMIUM_PATH || undefined});
@@ -223,8 +309,12 @@ async function main() {
       console.log('Both roles passed the desktop layout, delayed-model navigation, command, grant, narrow width and sign-out checks.');
     }
     await studentChatChecks(page);
+    for (const role of ['Student', 'Staff']) {
+      for (const view of ['chat', 'code']) await answerChecks(page, role, view);
+    }
     assert.deepEqual(errors,[]);
     console.log('Student Chat passed running, cooldown, draft, no-replay, workspace and sign-out checks.');
+    console.log('Both roles passed Chat and Code copy, clipboard-failure, and uncertain-usage renderer checks.');
   } finally { await browser.close(); }
 }
 main().catch(error => {console.error(error); process.exitCode = 1;});

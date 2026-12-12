@@ -51,9 +51,25 @@
     }
     if (last < text.length) parent.append(text.slice(last));
   }
-  function markdown(text) {
+  const copyValues = new WeakMap();
+  function copyButton(label, text, className, title) {
+    const button = element("button", label, className);
+    button.type = "button";
+    button.title = title;
+    button.setAttribute("aria-live", "polite");
+    copyValues.set(button, { label, text, timer: null });
+    return button;
+  }
+  function openingFence(line) {
+    return /^[ \t]*(`{3,}|~{3,})[ \t]*([\w+#.-]*)[ \t]*$/.exec(line);
+  }
+  function closesFence(line, marker) {
+    const closing = line.trim();
+    return closing.length >= marker.length && [...closing].every(char => char === marker[0]);
+  }
+  function markdown(text, copyable = false) {
     const root = element("div", undefined, "md");
-    const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+    const lines = String(text).split(/(\r\n|[\r\n])/);
     let paragraph = [];
     let list = null;
     const flush = () => {
@@ -65,17 +81,24 @@
       }
     };
     const endList = () => { list = null; };
-    for (let i = 0; i < lines.length; i++) {
+    for (let i = 0; i < lines.length; i += 2) {
       const line = lines[i];
-      const fence = /^\s*```\s*([\w+#.-]*)\s*$/.exec(line);
+      const fence = openingFence(line);
       if (fence) {
         flush(); endList();
         const code = [];
-        while (++i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i]);
+        while ((i += 2) < lines.length && !closesFence(lines[i], fence[1])) {
+          code.push(lines[i], lines[i + 1] || "");
+        }
+        const source = code.join("");
+        const block = element("div", undefined, "md-code-block");
+        const header = element("div", undefined, "md-code-header");
+        header.append(element("span", fence[2] || "Code"));
+        if (copyable && i < lines.length) header.append(copyButton("Copy code", source, "code-copy", "Copy this code block"));
         const pre = element("pre", undefined, "md-code");
-        if (fence[1]) pre.dataset.lang = fence[1];
-        pre.append(element("code", code.join("\n")));
-        root.append(pre);
+        pre.append(element("code", source));
+        block.append(header, pre);
+        root.append(block);
         continue;
       }
       if (!line.trim()) { flush(); endList(); continue; }
@@ -139,33 +162,37 @@
       const [question, ...files] = text.split("\n\n[Attached file: ");
       node.textContent = question;
       for (const file of files) node.append(element("span", "📄 " + file.split("]")[0], "file-chip sent"));
-    } else node.append(markdown(text));
-    if (!mine && copyable) {
-      const copy = element("button", "Copy", "bubble-tool");
-      copy.type = "button";
-      copy.dataset.copy = text;
-      copy.title = "Copy this answer";
-      node.append(copy);
-    }
+    } else node.append(markdown(text, copyable));
+    if (!mine && copyable) node.append(copyButton("Copy", text, "bubble-tool", "Copy this answer"));
     return node;
   }
   function copyText(button) {
-    const text = button.dataset.copy;
-    const done = ok => { button.textContent = ok ? "Copied ✓" : "Copy failed"; setTimeout(() => { button.textContent = "Copy"; }, 1600); };
-    const fallback = () => {
-      const area = element("textarea");
-      area.value = text;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed"; area.style.opacity = "0";
-      document.body.append(area);
-      area.select();
-      let ok = false;
-      try { ok = document.execCommand("copy"); } catch { ok = false; }
-      area.remove();
-      done(ok);
+    const value = copyValues.get(button);
+    const done = ok => {
+      clearTimeout(value.timer);
+      button.textContent = ok ? "Copied ✓" : "Copy failed";
+      value.timer = setTimeout(() => { button.textContent = value.label; }, 1600);
     };
-    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(() => done(true), fallback);
-    else fallback();
+    const fallback = () => {
+      // Set the clipboard payload directly. A textarea value normalizes CRLF.
+      let copied = false;
+      const onCopy = event => {
+        if (!event.clipboardData) return;
+        event.clipboardData.setData("text/plain", value.text);
+        event.preventDefault();
+        copied = true;
+      };
+      document.addEventListener("copy", onCopy, { capture: true, once: true });
+      try { done(document.execCommand("copy") && copied); } catch { done(false); }
+      finally { document.removeEventListener("copy", onCopy, true); }
+    };
+    try {
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(value.text).then(() => done(true), fallback);
+        return;
+      }
+    } catch { /* The legacy clipboard path may still be available. */ }
+    fallback();
   }
 
   /* Wallpapers drawn by ci/make-backgrounds.py. Each style offers its own set; any saved choice still works. */
@@ -427,7 +454,9 @@
       edit.type = "button"; edit.dataset.editLast = "";
       if (chat.messages.at(-1)?.text.startsWith("\u26a0")) edit.classList.add("edit-rejected");
       edit.title = "Put your last question back in the box to change it";
-      tools.append(retry, edit);
+      const latest = chat.messages.at(-1)?.text || "";
+      if (!latest.startsWith("\u26a0") || !unconfirmedTurn(latest.replace(/^\u26a0\s*/, ""))) tools.append(retry);
+      tools.append(edit);
       log.append(tools);
     }
     log.scrollTop = log.scrollHeight;
@@ -604,20 +633,23 @@
 
   /* Code */
   // The native side sends one log; split it into bubbles and activity chips.
-  const PROBLEM = /^(Codex did not complete|Codex could not|Codex stopped|Codex ended|The Classroom gateway|The TTA gateway|The assistant\u2019s reply was too long|Classroom is busy|Classroom sign-in|Classroom approval|This model or project|The gateway limit|Your TTA AI allowance)/;
+  function unconfirmedTurn(text) {
+    return /^(?:TTA AI could not confirm this request|The TTA AI answer was interrupted|Classroom could not confirm the gateway request)|reservation remains held/i.test(text);
+  }
+  const PROBLEM = /^(Codex did not complete|Codex could not|Codex stopped|Codex ended|The Classroom gateway|The TTA gateway|TTA AI could not confirm this request|The TTA AI answer was interrupted|Classroom could not confirm the gateway request|The assistant\u2019s reply was too long|Classroom is busy|Classroom sign-in|Classroom approval|This model or project|The gateway limit|Your TTA AI allowance)/;
   /* A problem in the Code tab: shown apart from answers, with the next step as a button. */
   function problem(text) {
     const node = element("div", undefined, "bubble notice");
     node.append(element("strong", "⚠ Something stopped the assistant", "notice-title"), markdown(text));
     const actions = element("div", undefined, "notice-actions");
-    if (/too long for the TTA gateway|more in one reply than the TTA gateway allows/.test(text)) {
+    if (!unconfirmedTurn(text) && /too long for the TTA gateway|more in one reply than the TTA gateway allows/.test(text)) {
       const go = element("button", "Continue in smaller steps", "primary");
       go.type = "button";
       go.dataset.suggest = "Continue in smaller steps: at most 150 lines per edit.";
       go.dataset.submit = "true";
       actions.append(go);
     }
-    if (/thought this was a repeat|Codex did not complete|could not complete the request|could not reach/.test(text) && lastCodePrompt) {
+    if (!unconfirmedTurn(text) && /thought this was a repeat|Codex did not complete|could not complete the request|could not reach/.test(text) && lastCodePrompt) {
       const again = element("button", "Send it again", "primary");
       again.type = "button";
       again.dataset.resend = "true";
@@ -659,9 +691,31 @@
       return button;
     }));
   }
+  function transcriptParts(output) {
+    // The native transcript uses blank lines between entries. A blank line
+    // inside a fence remains part of the answer, even before a tool-like line.
+    const parts = [];
+    let marker = "";
+    let chunk = [];
+    for (const part of (output || "").split("\n\n")) {
+      chunk.push(part);
+      for (const line of part.split(/\r\n|[\r\n]/)) {
+        if (marker) {
+          if (closesFence(line, marker)) marker = "";
+        } else {
+          marker = openingFence(line)?.[1] || "";
+        }
+      }
+      if (marker) continue;
+      parts.push(chunk.join("\n\n"));
+      chunk = [];
+    }
+    if (chunk.length) parts.push(chunk.join("\n\n"));
+    return parts;
+  }
   function chatItems(output) {
     const items = [];
-    for (const part of (output || "").split("\n\n")) {
+    for (const part of transcriptParts(output)) {
       if (!part.trim()) continue;
       let match;
       if (part.startsWith("You: ")) items.push({ kind: "me", text: part.slice(5) });
@@ -717,7 +771,7 @@
     for (const item of items) {
       if (item.kind === "activity") log.append(element("span", item.text, "activity " + (item.tone || "")));
       else if (item.kind === "problem") log.append(problem(item.text));
-      else log.append(bubble(item.text, item.kind === "me"));
+      else log.append(bubble(item.text, item.kind === "me", true));
     }
     if (codex?.running) {
       const busy = items.length && items[items.length - 1].kind !== "me";
@@ -969,7 +1023,7 @@
       if (state.codexConsented) open(); else askConsent("code", allowProvider => { send("codex-consent", allowProvider); open(); });
       return;
     }
-    if (button.dataset.copy !== undefined) { copyText(button); return; }
+    if (copyValues.has(button)) { copyText(button); return; }
     if (button.dataset.detach !== undefined) { send("chat-detach", Number(button.dataset.detach)); return; }
     if (button.dataset.editLast !== undefined) {
       const last = [...(state.chat?.messages || [])].reverse().find(message => message.me);
