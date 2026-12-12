@@ -127,14 +127,14 @@ pub(crate) fn run(device: &NativeDevice, full: bool, mut progress: impl FnMut(&s
     let at_chat = Instant::now();
     progress("Testing Chat…");
     let mut answer = String::new();
-    let chat = if project.is_empty() { Err("skipped: no project".to_owned()) } else {
+    let chat = if project.is_empty() { Err("skipped: no project".into()) } else {
         crate::stock_codex::chat_turn(device, &project, &[], "Reply with exactly the word OK and nothing else.",
             device.role() == Role::Staff, false, &crate::chat_context::build(None, device.role() == Role::Staff, None), |text| answer.push_str(text))
     };
     check("Chat answers", at_chat, chat.is_ok() && answer.to_ascii_uppercase().contains("OK"),
         format!("result={:?}\nanswer={:?}", chat.as_ref().err(), answer.chars().take(200).collect::<String>()), &mut checks);
 
-    let chat_allowance = chat.as_ref().err().is_some_and(|error| error.contains("allowance is used up"));
+    let chat_allowance = chat.as_ref().err().is_some_and(|error| error.message.contains("allowance is used up"));
     if setup.is_ok() && codex && !chat_allowance {
         match prepare(&folder) {
             Err(error) => check("Prepare test folder", Instant::now(), false, error, &mut checks),

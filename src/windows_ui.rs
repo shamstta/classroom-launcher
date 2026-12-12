@@ -432,7 +432,7 @@ enum Event {
     CodexFinished(Result<String, String>),
     CodexEvent(crate::stock_codex::CodingEvent),
     ChatDelta(u64, String),
-    ChatFinished(u64, Result<(), String>),
+    ChatFinished(u64, Result<(), crate::stock_codex::ChatError>),
     CodeSnapshot(crate::changes::Snapshot),
     UpdateAvailable(String, String),
     SelfTestProgress(String),
@@ -462,6 +462,8 @@ enum LibraryTab { Store, Library }
 /// "Ask TTA AI": a plain question-and-answer conversation, no files.
 #[derive(Default)]
 struct AskChat {
+    generation: u64,
+    retry_until: Option<std::time::Instant>,
     messages: Vec<(bool, String)>,
     partial: String,
     running: bool,
@@ -662,7 +664,7 @@ impl Window {
         self.codex_chat = None;
         self.hosted_launch_consent = None;
         // A new turn number makes any answer still streaming for the old account land nowhere.
-        self.ask = AskChat { turn: self.ask.turn + 1, ..AskChat::default() };
+        self.ask = AskChat { turn: self.ask.turn + 1, generation: self.ask.generation + 1, ..AskChat::default() };
         self.codex_consented_project = None;
         *self.recent.borrow_mut() = RecentWork::default();
         self.approved = false;
@@ -915,7 +917,7 @@ impl Window {
     fn ask_prompt(&mut self, hwnd: Handle, prompt: String) {
         let prompt = prompt.trim().to_owned();
         // Typed questions are limited in the page; retried ones may also carry attached files.
-        if self.ask.running || prompt.is_empty() || prompt.len() > 40_000 { return; }
+        if self.ask.running || crate::stock_codex::chat_retry_seconds(self.ask.retry_until) > 0 || prompt.is_empty() || prompt.len() > 40_000 { return; }
         let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
         let Some(project) = self.selected_project(hwnd)
             .filter(|project| ["read", "infer"].iter().all(|permission| project.permissions.contains(*permission))) else {
@@ -931,8 +933,7 @@ impl Window {
             self.status(hwnd, "Confirm the TTA Auto notice to send your question.");
             return;
         }
-        let history = self.ask.messages.iter()
-            .filter(|(user, text)| *user || !text.starts_with('\u{26a0}')).cloned().collect::<Vec<_>>();
+        let history = crate::stock_codex::chat_history(&self.ask.messages);
         // Attached files go with this question and are kept in the saved conversation.
         let mut prompt = prompt;
         for (name, text) in std::mem::take(&mut self.ask.files) {
@@ -1046,7 +1047,7 @@ impl Window {
         if let Some(chat) = saved {
             self.ask = AskChat { messages: chat.messages, project: Some(chat.project),
                 consented_project: self.ask.consented_project.take(), allow_extra_provider: self.ask.allow_extra_provider,
-                turn: self.ask.turn + 1,
+                turn: self.ask.turn + 1, generation: self.ask.generation + 1,
                 id: Some(chat.id), ..AskChat::default() };
         }
     }
@@ -1817,7 +1818,12 @@ Publisher
             "chatMatchesProject": chat_matches_project,
             "chat": if approved { Some(serde_json::json!({
                 "messages": self.ask.messages.iter().map(|(user, text)| serde_json::json!({"me": user, "text": text})).collect::<Vec<_>>(),
-                "partial": self.ask.partial, "running": self.ask.running,
+                "partial": self.ask.partial, "running": self.ask.running, "generation": self.ask.generation,
+                "retryUntilMs": self.ask.retry_until.map(|until| {
+                    let now = std::time::SystemTime::now();
+                    let remaining = until.saturating_duration_since(std::time::Instant::now());
+                    (now + remaining).duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+                }),
                 "files": self.ask.files.iter().map(|(name, text)| serde_json::json!({"name": name, "size": text.len()})).collect::<Vec<_>>(),
             })) } else { None },
             "changes": if approved { serde_json::json!({"files": self.code_changes,
@@ -1932,7 +1938,7 @@ Publisher
                 OpenChat(id) => self.open_saved_chat(&id),
                 ForgetChat(id) if !self.ask.running => self.forget_chat(&id),
                 OpenCodeSession(id) => self.open_saved_code(hwnd, &id),
-                ChatClear if !self.ask.running => self.ask = AskChat { turn: self.ask.turn + 1,
+                ChatClear if !self.ask.running => self.ask = AskChat { turn: self.ask.turn + 1, generation: self.ask.generation + 1,
                     consented_project: self.ask.consented_project.take(), allow_extra_provider: self.ask.allow_extra_provider,
                     ..AskChat::default() },
                 ChatStop if self.ask.running => {
@@ -1944,7 +1950,7 @@ Publisher
                         else { format!("{answer}\n\n*(Stopped.)*") }));
                     self.save_chat();
                 }
-                ChatRetry if !self.ask.running
+                ChatRetry if !self.ask.running && crate::stock_codex::chat_retry_seconds(self.ask.retry_until) == 0
                     && self.selected_project(hwnd).is_some_and(|project| self.ask.project.as_ref() == Some(&project.id)) => {
                     if let Some(at) = self.ask.messages.iter().rposition(|(mine, _)| *mine) {
                         let (_, question) = self.ask.messages[at].clone();
@@ -2381,7 +2387,8 @@ Publisher
                     let answer = std::mem::take(&mut self.ask.partial);
                     if !answer.trim().is_empty() { self.ask.messages.push((false, answer)); }
                     if let Err(error) = result {
-                        self.ask.messages.push((false, format!("\u{26a0} {error}")));
+                        self.ask.retry_until = error.retry_after.map(|delay| std::time::Instant::now() + delay);
+                        self.ask.messages.push((false, format!("\u{26a0} {}", error.message)));
                     }
                     self.save_chat();
                 }

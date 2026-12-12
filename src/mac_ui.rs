@@ -207,6 +207,8 @@ struct CodexChat {
 
 struct QuestionChat {
     panel: ConversationPanel,
+    identity: std::sync::Arc<()>,
+    retry_until: Option<std::time::Instant>,
     project: String,
     history: Vec<(bool, String)>,
     allow_extra_provider: bool,
@@ -1412,16 +1414,23 @@ fn open_ask() {
             screen(|view| unsafe {
                 let panel = conversation_panel(view, "Chat · TTA Auto", &project.id,
                     "Ask a question", SEND_ASK, CLOSE_ASK, true);
-                view.ask_chat = Some(QuestionChat { panel, project: project.id.clone(), history: Vec::new(), allow_extra_provider });
+                view.ask_chat = Some(QuestionChat { panel, project: project.id.clone(), history: Vec::new(), allow_extra_provider, identity: std::sync::Arc::new(()), retry_until: None });
             });
             line("TTA Auto Chat is ready.");
         });
     });
 }
 
+unsafe fn set_chat_retry_button(chat: &QuestionChat) {
+    let seconds = stock_codex::chat_retry_seconds(chat.retry_until);
+    let title = if seconds > 0 { format!("Wait {seconds}s") } else { "Send".into() };
+    send!(chat.panel.send as Obj, "setTitle:", (string(&title)): Obj => ());
+    send!(chat.panel.send as Obj, "setEnabled:", (seconds == 0): bool => ());
+}
+
 fn send_ask_prompt() {
     let Some(device) = ACCOUNT.lock().ok().and_then(|slot| slot.clone()).filter(|device| device.active()) else { return; };
-    let Some((project, history, prompt, allow_extra_provider)) = screen(|view| {
+    let Some((project, history, prompt, allow_extra_provider, chat_identity)) = screen(|view| {
         let chat = view.ask_chat.as_mut()?;
         let field = chat.panel.prompt as Obj;
         let prompt = unsafe {
@@ -1429,7 +1438,7 @@ fn send_ask_prompt() {
             if bytes.is_null() { return None; }
             CStr::from_ptr(bytes).to_string_lossy().trim().to_owned()
         };
-        if prompt.is_empty() { return None; }
+        if prompt.is_empty() || view.busy || stock_codex::chat_retry_seconds(chat.retry_until) > 0 { return None; }
         if prompt.len() > crate::onboarding_ui::MAX_PROMPT_BYTES {
             crate::onboarding_ui::append(&mut chat.panel.transcript, "Use a shorter question.");
             render_conversation(&chat.panel);
@@ -1442,7 +1451,7 @@ fn send_ask_prompt() {
             send!(chat.panel.send as Obj, "setEnabled:", (false): bool => ());
         }
         render_conversation(&chat.panel);
-        Some((chat.project.clone(), chat.history.clone(), prompt, chat.allow_extra_provider))
+        Some((chat.project.clone(), chat.history.clone(), prompt, chat.allow_extra_provider, chat.identity.clone()))
     }).flatten() else { return; };
     begin("TTA Auto is working…", move || {
         let mut reply = String::new();
@@ -1451,10 +1460,12 @@ fn send_ask_prompt() {
         let result = stock_codex::chat_turn(&device, &project, &history, &prompt, staff, allow_extra_provider, &context, |part| reply.push_str(part));
         post(move || {
             if !device.active() { return; }
-            screen(|view| {
-                let Some(chat) = &mut view.ask_chat else { return; };
+            let waiting = screen(|view| {
+                let chat = view.ask_chat.as_mut()
+                    .filter(|chat| std::sync::Arc::ptr_eq(&chat.identity, &chat_identity))?;
                 if let Err(error) = result {
-                    crate::onboarding_ui::append(&mut chat.panel.transcript, &error);
+                    crate::onboarding_ui::append(&mut chat.panel.transcript, &error.message);
+                    chat.retry_until = error.retry_after.map(|delay| std::time::Instant::now() + delay);
                     unsafe { send!(chat.panel.prompt as Obj, "setStringValue:", (string(&prompt)): Obj => ()); }
                 } else {
                     crate::onboarding_ui::append(&mut chat.panel.transcript, &reply);
@@ -1463,10 +1474,31 @@ fn send_ask_prompt() {
                 render_conversation(&chat.panel);
                 unsafe {
                     send!(chat.panel.prompt as Obj, "setEnabled:", (true): bool => ());
-                    send!(chat.panel.send as Obj, "setEnabled:", (true): bool => ());
+                    set_chat_retry_button(chat);
                 }
-            });
+                chat.retry_until
+            }).flatten();
             line("TTA Auto Chat is ready.");
+            if let Some(until) = waiting {
+                let owner = std::sync::Arc::downgrade(&chat_identity);
+                thread::spawn(move || {
+                    while owner.strong_count() > 0 {
+                        thread::sleep(std::time::Duration::from_secs(1));
+                        let finished = stock_codex::chat_retry_seconds(Some(until)) == 0;
+                        let pending_chat = owner.clone();
+                        post(move || {
+                            let Some(owner) = pending_chat.upgrade() else { return; };
+                            screen(|view| {
+                                if let Some(chat) = view.ask_chat.as_ref().filter(|chat|
+                                    std::sync::Arc::ptr_eq(&chat.identity, &owner) && chat.retry_until == Some(until)) {
+                                    unsafe { set_chat_retry_button(chat); }
+                                }
+                            });
+                        });
+                        if finished { break; }
+                    }
+                });
+            }
         });
     });
 }
@@ -1990,6 +2022,42 @@ unsafe fn smoke_hidden() -> Result<(), String> {
     let library_preview = has_flag("--library-preview");
     let staff_preview = has_flag("--staff-preview");
     let unadopted_preview = has_flag("--unadopted-store-preview");
+    if has_flag("--chat-retry-preview") {
+        return screen(|view| {
+            let panel = conversation_panel(view, "Chat · TTA Auto", "greeting-fixture",
+                "Ask a question", SEND_ASK, CLOSE_ASK, false);
+            let mut chat = QuestionChat { panel, project: "greeting-fixture".into(),
+                history: Vec::new(), allow_extra_provider: false, identity: std::sync::Arc::new(()),
+                retry_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(45)) };
+            let draft = "Explain what a loop is.";
+            let field = chat.panel.prompt as Obj;
+            let button = chat.panel.send as Obj;
+            send!(field, "setStringValue:", (string(draft)): Obj => ());
+            crate::onboarding_ui::append(&mut chat.panel.transcript,
+                "You reached the private model’s short request limit. Your question is still here.");
+            render_conversation(&chat.panel);
+            set_chat_retry_button(&chat);
+            let title = send!(button, "title" => Obj);
+            if send!(button, "isEnabled" => bool) ||
+                !send!(title, "hasPrefix:", (string("Wait ")): Obj => bool) {
+                return Err("The AppKit Chat button did not show the waiting state.".into());
+            }
+            if let Some(output) = output {
+                capture_view(send!(chat.panel.window as Obj, "contentView" => Obj), output)?;
+            }
+            chat.retry_until = Some(std::time::Instant::now());
+            set_chat_retry_button(&chat);
+            let title = send!(button, "title" => Obj);
+            let value = send!(field, "stringValue" => Obj);
+            if !send!(button, "isEnabled" => bool) ||
+                !send!(title, "isEqualToString:", (string("Send")): Obj => bool) ||
+                !send!(value, "isEqualToString:", (string(draft)): Obj => bool) {
+                return Err("The AppKit Chat button did not return to Send with the draft intact.".into());
+            }
+            println!("AppKit Chat wait, ready and retained draft checks passed.");
+            Ok(())
+        }).ok_or("No AppKit screen.")?;
+    }
     if has_flag("--codex-preview") {
         let role = if staff_preview { identity::Role::Staff } else { identity::Role::Student };
         account_changed(Some(AccountLabels {

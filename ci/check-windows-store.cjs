@@ -142,6 +142,61 @@ async function signedInChecks(page, role) {
   await page.setViewportSize({width:1016,height:705});
   return geometry;
 }
+async function studentChatChecks(page) {
+  const project = 'fixture-project';
+  const signedIn = {
+    ...signedOut, signedIn: true, role: 'student', accountName: 'Fixture Student',
+    selectedProject: project, projects: [project], chatConsented: true, chatMatchesProject: true,
+    controls: {'chat-prompt': true, 'chat-retry': true},
+    chat: {generation: 1, messages: [], partial: '', running: false},
+  };
+  const render = value => page.evaluate(data => window.renderClassroom(data), value);
+  const submissions = () => page.evaluate(() => fixtureMessages.filter(message => message.type === 'chat-prompt'));
+  await render(signedIn);
+  await page.locator('[data-tab="chat"]').click();
+  const composer = page.locator('#chat-prompt');
+  const send = page.locator('#chat-send');
+  const hint = page.locator('#chat-hint');
+  const question = 'Explain what a loop is.';
+  await composer.fill(question);
+  await send.click();
+  assert.equal((await submissions()).at(-1).value, question);
+  const sent = [{me: true, text: question}];
+  await render({...signedIn, chat: {...signedIn.chat, running: true, messages: sent}});
+  assert.match(await page.locator('#chat-log').innerText(), /TTA Auto is thinking/);
+  const failed = {...signedIn, chat: {...signedIn.chat,
+    messages: [...sent, {me: false, text: '⚠ You reached the private model’s short request limit.'}],
+    retryUntilMs: Date.now() + 2300,
+  }};
+  const count = (await submissions()).length;
+  await render(failed);
+  assert.match(await hint.innerText(), /send again in \d+s/i);
+  assert.equal(await send.isEnabled(), false);
+  assert.equal(await page.getByRole('button', {name: /Retry/}).isEnabled(), false);
+  assert.equal(await composer.isEditable(), true);
+  await page.evaluate(() => document.documentElement.dataset.view = 'simple');
+  await page.getByRole('button', {name: /Edit question/}).click();
+  assert.equal(await composer.inputValue(), question);
+  await composer.fill('Explain loops with a simple example.');
+  await composer.press('Enter');
+  assert.equal((await submissions()).length, count);
+  await page.waitForFunction(() => !document.getElementById('chat-send').disabled);
+  assert.equal((await submissions()).length, count);
+  assert.equal(await composer.inputValue(), 'Explain loops with a simple example.');
+  await snapshot(page, 'windows-student-chat-ready');
+
+  // A new conversation, a different workspace, or a signed-out account must
+  // not inherit a draft or show the prior conversation's timer.
+  await render({...failed, chat: {...failed.chat, retryUntilMs: Date.now() + 60_000}});
+  await snapshot(page, 'windows-student-chat-cooldown');
+  await render({...failed, selectedProject: 'other-project', chatMatchesProject: false});
+  assert.equal(await composer.inputValue(), '');
+  assert.doesNotMatch(await hint.innerText(), /send again in/);
+  await render({...signedIn, chat: {...signedIn.chat, generation: 2}});
+  await composer.fill('Fixture draft');
+  await render(signedOut);
+  assert.equal(await composer.inputValue(), '');
+}
 async function main() {
   if (output) fs.mkdirSync(output, {recursive: true});
   const browser = await chromium.launch({headless:true, executablePath:process.env.CHROMIUM_PATH || undefined});
@@ -163,9 +218,13 @@ async function main() {
     await page.evaluate(data => window.renderClassroom(data), signedOut);
     assert.equal(await page.locator('#remember-row').isVisible(), false);
     await snapshot(page, 'windows-login');
-    for (const role of ['Student','Staff']) console.log(role, await signedInChecks(page,role));
+    if (!process.env.TTA_CHAT_FIXTURE_ONLY) {
+      for (const role of ['Student','Staff']) console.log(role, await signedInChecks(page,role));
+      console.log('Both roles passed the desktop layout, delayed-model navigation, command, grant, narrow width and sign-out checks.');
+    }
+    await studentChatChecks(page);
     assert.deepEqual(errors,[]);
-    console.log('Both roles passed the desktop layout, delayed-model navigation, command, grant, narrow width and sign-out checks.');
+    console.log('Student Chat passed running, cooldown, draft, no-replay, workspace and sign-out checks.');
   } finally { await browser.close(); }
 }
 main().catch(error => {console.error(error); process.exitCode = 1;});

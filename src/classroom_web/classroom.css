@@ -620,7 +620,7 @@ details.more select { max-width: 320px; }
 .update-pill[hidden] { display: none; }
 @keyframes pill-glow { 50% { box-shadow: 0 0 0 4px #2e9b5744; } }
 @media (prefers-reduced-motion: reduce) { .update-pill { animation: none; } }
-:root[data-view="simple"] .turn-tools .ghost-button[data-edit-last] { display: none; }
+:root[data-view="simple"] .turn-tools .ghost-button[data-edit-last]:not(.edit-rejected) { display: none; }
 .file-chip.sent { display: flex; width: fit-content; margin-top: 6px; background: #ffffff22; }
 
 /* 0.1.26: keep "More options" in view: the web-page list scrolls on its own after two rows */

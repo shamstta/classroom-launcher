@@ -349,11 +349,30 @@
     }));
     if (!recent.chats?.length) list.append(element("li", "Your chats appear here.", "recent-empty"));
   }
+  let chatRetryTimer;
+  function chatRetrySeconds() {
+    if (!state?.chatMatchesProject) return 0;
+    return Math.max(0, Math.ceil(((state?.chat?.retryUntilMs ?? 0) - Date.now()) / 1000));
+  }
+  function renderChatRetry() {
+    clearTimeout(chatRetryTimer);
+    const remaining = chatRetrySeconds();
+    const ready = Boolean(state.controls?.["chat-prompt"]);
+    byId("chat-send").disabled = !ready || remaining > 0;
+    const retry = byId("chat-log").querySelector('[data-command="chat-retry"]');
+    if (retry) retry.disabled = remaining > 0 || !state.controls?.["chat-retry"];
+    byId("chat-hint").textContent = remaining > 0 ? `You can send again in ${remaining}s. Nothing will resend automatically.`
+      : state.chat?.running ? "TTA AI is answering…"
+      : ready ? "Press Enter to send, Shift+Enter for a new line."
+      : state.chatMatchesProject === false ? "Switch back to this conversation’s workspace or start a new chat."
+      : "Chat needs an approved workspace for TTA Auto.";
+    if (remaining > 0) chatRetryTimer = setTimeout(renderChatRetry, 250);
+  }
   function renderAsk(force) {
     const chat = state.chat || { messages: [], partial: "", running: false };
     const key = JSON.stringify(chat);
     const sendable = Boolean(state.controls?.["chat-prompt"]);
-    byId("chat-prompt").disabled = byId("chat-send").disabled = !sendable;
+    byId("chat-prompt").disabled = !sendable;
     renderChatSide();
     byId("chat-send").hidden = chat.running;
     byId("chat-stop").hidden = !chat.running;
@@ -369,11 +388,10 @@
       chip.append(remove);
       return chip;
     }));
-    byId("chat-hint").textContent = chat.running ? "TTA AI is answering…"
-      : sendable ? "Press Enter to send, Shift+Enter for a new line."
-      : state.chatMatchesProject === false ? "Switch back to this conversation’s workspace or start a new chat."
-      : "Chat needs an approved workspace for TTA Auto.";
-    if (!force && key === lastAsk) return;
+    if (!force && key === lastAsk) {
+      renderChatRetry();
+      return;
+    }
     const grew = (JSON.parse(lastAsk || "{\"messages\":[]}").messages || []).length < chat.messages.length;
     lastAsk = key;
     // The question is cleared only once the app has accepted it (it may ask for consent first).
@@ -400,17 +418,20 @@
     }
     if (chat.running) {
       if (chat.partial) log.append(bubble(chat.partial, false));
-      else log.append(element("span", picked ? picked.label + " is thinking… (the answer appears all at once)" : "Thinking…", "activity wait"));
+      else log.append(element("span", "TTA Auto is thinking…", "activity wait"));
     } else if (chat.messages.some(message => message.me)) {
       const tools = element("div", undefined, "turn-tools");
       const retry = element("button", "↻ Retry", "ghost-button");
       retry.type = "button"; retry.dataset.command = "chat-retry"; retry.title = "Ask the last question again";
       const edit = element("button", "✎ Edit question", "ghost-button");
-      edit.type = "button"; edit.dataset.editLast = ""; edit.title = "Put your last question back in the box to change it";
+      edit.type = "button"; edit.dataset.editLast = "";
+      if (chat.messages.at(-1)?.text.startsWith("\u26a0")) edit.classList.add("edit-rejected");
+      edit.title = "Put your last question back in the box to change it";
       tools.append(retry, edit);
       log.append(tools);
     }
     log.scrollTop = log.scrollHeight;
+    renderChatRetry();
   }
 
   /* Setup */
@@ -859,6 +880,8 @@
     const consentChanged = changedUser || state?.role !== next.role || state?.selectedProject !== next.selectedProject
       || state?.ownKeys?.use !== next.ownKeys?.use || state?.selectedModel !== next.selectedModel;
     if (consentAction && consentChanged) closeConsent(false);
+    if (changedUser || state?.selectedProject !== next.selectedProject
+      || state?.chat?.generation !== next.chat?.generation) byId("chat-prompt").value = "";
     const previousDraft = state?.codex?.restorePrompt;
     const previousStatus = state?.status;
     const wasReady = state ? readiness().all : false;
@@ -953,7 +976,7 @@
       if (!last) return;
       const box = byId("chat-prompt");
       box.value = last.text.split("\n\n[Attached file: ")[0];
-      send("chat-edit");
+      if (!state.chat.messages.at(-1)?.text.startsWith("\u26a0")) send("chat-edit");
       box.focus();
       return;
     }
@@ -1173,7 +1196,7 @@
   byId("code-model-select").addEventListener("change", event => { if (event.isTrusted) send("own-key-use", event.target.value); });
   byId("chat-form").addEventListener("submit", event => {
     event.preventDefault();
-    if (!event.isTrusted || !state?.controls?.["chat-prompt"]) return;
+    if (!event.isTrusted || !state?.controls?.["chat-prompt"] || chatRetrySeconds() > 0) return;
     const field = byId("chat-prompt");
     const prompt = field.value.trim();
     if (!prompt || new TextEncoder().encode(prompt).length > 8000) {

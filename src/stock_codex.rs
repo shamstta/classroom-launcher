@@ -42,4 +42,4 @@ mod anthropic_bridge;
 mod workspace;
 
 #[cfg(any(target_os = "macos", windows))]
-pub use workspace::{account_access, forget_shared_sessions, stop_code, chat_turn, tool_turn, device_access, recent_sessions, report_inbox_live, run_turn, send_report, CodeSession};
+pub use workspace::{ChatError, chat_history, chat_retry_seconds, account_access, forget_shared_sessions, stop_code, chat_turn, tool_turn, device_access, recent_sessions, report_inbox_live, run_turn, send_report, CodeSession};

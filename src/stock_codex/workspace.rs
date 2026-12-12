@@ -374,6 +374,79 @@ fn gateway_path(method: &str, url: &str, private: &str) -> Option<String> {
 #[cfg(any(windows, target_os = "macos"))]
 pub use platform::{chat_turn, tool_turn, device_access, recent_sessions, report_inbox_live, run_turn, send_report};
 
+/// A Chat failure and the server's explicit waiting period, if any.
+#[derive(Debug)]
+pub struct ChatError {
+    pub message: String,
+    pub retry_after: Option<std::time::Duration>,
+}
+
+impl From<String> for ChatError {
+    fn from(message: String) -> Self {
+        Self { message, retry_after: None }
+    }
+}
+
+impl From<&str> for ChatError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+fn student_chat_limit(packet: &serde_json::Value, reason_header: Option<&str>, retry_after: Option<&str>) -> ChatError {
+    let error = &packet["error"];
+    let code = error["code"].as_str().or(reason_header)
+        .or_else(|| error["type"].as_str());
+    let reason = error["message"].as_str();
+    let message = match (code, reason) {
+        (Some("busy" | "local_busy" | "qwen_busy"), _) |
+        (_, Some("The local model is busy." | "Private Qwen is busy. No hosted request was sent.")) =>
+            "The private model is busy. Your question is still here.",
+        (Some("cooldown" | "local_cooldown" | "local_rate_limit"), _) |
+        (_, Some("The local model is at its usage limit.")) =>
+            "You reached the private model’s short request limit. Your question is still here.",
+        (Some("allowance" | "individual_allowance" | "insufficient_allowance"), _) |
+        (_, Some("Your allowance cannot cover this request. Use a local option." | "The current allowance cannot reserve this request.")) =>
+            "Your TTA AI allowance could not cover this request. Your question is still here.",
+        _ => "TTA AI declined this request because of a limit. The service did not give a specific reason. Your question is still here.",
+    };
+    let retry_after = retry_after.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| (1..=86_400).contains(seconds)).map(std::time::Duration::from_secs);
+    ChatError { message: message.into(), retry_after }
+}
+
+pub fn chat_retry_seconds(until: Option<std::time::Instant>) -> u64 {
+    until.map_or(0, |deadline| deadline.saturating_duration_since(std::time::Instant::now())
+        .as_millis().div_ceil(1000) as u64)
+}
+
+/// Keep the visible transcript, but do not put refused turns back into later requests.
+pub fn chat_history(messages: &[(bool, String)]) -> Vec<(bool, String)> {
+    let mut history = Vec::new();
+    let mut start = 0;
+    for (index, (user, text)) in messages.iter().enumerate() {
+        if *user {
+            start = history.len();
+        } else if text.starts_with('\u{26a0}') {
+            history.truncate(start);
+            continue;
+        }
+        history.push(messages[index].clone());
+    }
+    history
+}
+
+fn student_chat_greeting(route: Route, prompt: &str) -> Option<&'static str> {
+    if route != Route::StudentAuto {
+        return None;
+    }
+    match prompt.trim().trim_end_matches(['!', '.', '?', '।']).trim_end().to_ascii_lowercase().as_str() {
+        "hello" | "hi" | "hey" | "hello there" | "hi there" | "hey there" | "হাই" | "হ্যালো" =>
+            Some("Hello! What would you like to learn?\n\nClassroom greeting · no model used."),
+        _ => None,
+    }
+}
+
 /// A saved Codex conversation that the Home page offers to continue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeSession {
@@ -1112,7 +1185,7 @@ mod platform {
         allow_extra_provider: bool,
         context: &str,
         mut delta: impl FnMut(&str),
-    ) -> Result<(), String> {
+    ) -> Result<(), ChatError> {
         let scope = account_access(Some(device));
         if scope != Access::Ready {
             return Err(scope.message().into());
@@ -1130,6 +1203,10 @@ mod platform {
             .ok_or("This account does not have access to that project.")?;
         if !["read", "infer"].iter().all(|action| grant.permissions.contains(*action)) {
             return Err("This project is not approved for TTA AI chat.".into());
+        }
+        if let Some(greeting) = student_chat_greeting(route, prompt) {
+            delta(greeting);
+            return Ok(());
         }
         let gateway = Gateway {
             agent: upstream()?,
@@ -1161,26 +1238,40 @@ mod platform {
         let status = response.status();
         gateway.status.store(status, std::sync::atomic::Ordering::Relaxed);
         let stream = response.header("Content-Type").is_some_and(|kind| kind.starts_with("text/event-stream"));
+        if route == Route::StudentAuto && status == 429 {
+            return Err(read_student_chat_limit(response));
+        }
         if status != 200 || !stream {
             let mut text = String::new();
             let _ = response.into_reader().take(16_384).read_to_string(&mut text);
-            crate::diagnostics::log(&format!("Chat request failed: status {status}; body: {text}"));
+            crate::diagnostics::log(&format!("Chat request failed: status {status}"));
             let reported = serde_json::from_str::<serde_json::Value>(&text).ok()
                 .and_then(|value| value["error"]["message"].as_str().map(str::to_owned));
             if let Some(message) = allowance_failure(status, reported.as_deref().unwrap_or_default()) {
-                return Err(message);
+                return Err(message.into());
             }
             if let Some(message) = known_gateway_failure(status, reported.as_deref().unwrap_or_default()) {
                 return Err(message.into());
             }
-            if status == 409 { return Err(chat_failure(status)); }
+            if status == 409 { return Err(chat_failure(status).into()); }
             return Err(match (gateway.failed_upstream(), reported) {
                 (true, _) | (false, None) => chat_failure(status),
                 (false, Some(message)) => format!("TTA AI could not answer: {}", clean(&message)),
-            });
+            }.into());
         }
         log_auto_route("Chat", &response);
-        read_chat_stream(response.into_reader(), &mut delta)
+        read_chat_stream(response.into_reader(), &mut delta).map_err(Into::into)
+    }
+
+    pub(super) fn read_student_chat_limit(response: ureq::Response) -> ChatError {
+        let retry_after = response.header("Retry-After").map(str::to_owned);
+        let reason = response.header("X-TTA-Limit-Reason").map(str::to_owned);
+        let mut body = Vec::new();
+        let packet = match response.into_reader().take(16_385).read_to_end(&mut body) {
+            Ok(n) if n <= 16_384 => serde_json::from_slice(&body).unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
+        student_chat_limit(&packet, reason.as_deref(), retry_after.as_deref())
     }
 
     /// One OpenCode step over the same TTA route as Code and Chat: the Responses API, with
@@ -2171,6 +2262,64 @@ You cannot browse the web; say so only for live facts such as news, prices or we
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn student_chat_429_reads_structured_and_legacy_gateway_metadata() {
+        use serde_json::json;
+        for (packet, reason, after, expected, seconds) in [
+            (json!({"error":{"type":"student_codex_error","code":"local_cooldown"}}), None, Some("74"), "short request limit", Some(74)),
+            (json!({"error":{"type":"student_codex_error"}}), Some("local_busy"), None, "private model is busy", None),
+            (json!({"error":{"message":"The local model is at its usage limit."}}), None, None, "short request limit", None),
+            (json!({"error":{"message":"The local model is busy."}}), None, Some("3"), "private model is busy", Some(3)),
+            (json!({"error":{"message":"The current allowance cannot reserve this request."}}), None, None, "could not cover this request", None),
+            (json!({"error":{"code":"individual_allowance"}}), None, None, "could not cover this request", None),
+            (json!({"error":{"message":"raw text with allowance and busy"}}), None, Some("12"), "did not give a specific reason", Some(12)),
+            (json!(null), None, Some("18446744073709551615"), "did not give a specific reason", None),
+        ] {
+            let mut headers = String::new();
+            if let Some(reason) = reason { headers += &format!("X-TTA-Limit-Reason: {reason}\r\n"); }
+            if let Some(after) = after { headers += &format!("Retry-After: {after}\r\n"); }
+            let response: ureq::Response = format!("HTTP/1.1 429 Too Many Requests\r\n{headers}\r\n{packet}").parse().unwrap();
+            let error = platform::read_student_chat_limit(response);
+            assert!(error.message.contains(expected), "{error:?}");
+            assert_eq!(error.retry_after.map(|duration| duration.as_secs()), seconds);
+        }
+    }
+
+    #[test]
+    fn chat_does_not_replay_a_refused_question_or_its_attachment() {
+        let messages = [
+            (true, "Earlier question"), (false, "Earlier reply"),
+            (true, "Refused question with an attachment"), (false, "⚠ Short request limit"),
+            (true, "Later question"), (false, "Later reply"),
+        ].map(|(user, message)| (user, message.to_owned()));
+        assert_eq!(chat_history(&messages), [&messages[..2], &messages[4..]].concat());
+    }
+
+    #[test]
+    fn native_student_greeting_requires_approved_project_and_only_matches_standalone_prompts() {
+        use serde_json::json;
+        let device = crate::identity::fixture_portal(Role::Student, |operation, _| {
+            assert_eq!(operation, "projects", "local greeting may only check project permissions");
+            Ok(json!({"projects": [
+                {"id":"greeting-fixture","environments":{"staging":["read","infer"]}},
+                {"id":"read-only","environments":{"staging":["read"]}}
+            ]}))
+        });
+        for prompt in ["  Hello! ", "Hi?", "hey there", "হাই।", "হ্যালো"] {
+            let mut answer = String::new();
+            chat_turn(&device, "greeting-fixture", &[], prompt, false, false, "", |reply| answer.push_str(reply)).unwrap();
+            assert!(answer.contains("no model used"));
+        }
+        for project in ["not-granted", "read-only"] {
+            assert!(chat_turn(&device, project, &[], "hello", false, false, "", |_| panic!("unauthorized reply")).is_err());
+        }
+        for prompt in ["hello, help me", "হ্যালো, কিছু বুঝিয়ে দাও", "hello\n\n[Attached file: hello.txt]"] {
+            assert!(student_chat_greeting(Route::StudentAuto, prompt).is_none());
+        }
+        assert!(student_chat_greeting(Route::StaffClaude, "hello").is_none());
+    }
+
 
     #[test]
     fn shared_and_private_pc_sign_ins_can_both_use_code() {

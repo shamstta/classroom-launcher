@@ -35,7 +35,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "Staff and students can install the Codex CLI and code from Classroom in an approved local project folder. Existing workspace permissions and model limits apply.";
+pub const CHANGELOG: &str = "Student Chat answers simple greetings on this device. If Chat needs you to wait, it keeps your question and shows when you can send it again.";
 
 fn main() {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
