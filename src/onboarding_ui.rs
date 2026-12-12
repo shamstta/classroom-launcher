@@ -50,3 +50,8 @@ pub(crate) fn setup_next(steps: [bool; 5]) -> &'static str {
     steps.iter().position(|step| !step)
         .map_or("Send a coding task", |index| NEXT_ACTIONS[index])
 }
+
+/// Shown before a managed coding session starts. Provider eligibility and
+/// project consent are enforced by TTA independently of this notice.
+pub const AUTO_CODE_NOTICE: &str = "TTA Auto uses the school’s private model or an approved provider such as Claude or DeepSeek. Hosted providers may receive your prompt, relevant project excerpts and tool output only under the account’s and workspace’s existing approvals. Publishing to the preview server is separate.";
+pub const AUTO_CHAT_NOTICE: &str = "Your question and conversation go through TTA Auto. The school’s private model or an approved provider such as Claude or DeepSeek may answer when allowed for this account and workspace. Chat has no access to your project files.";

@@ -218,7 +218,7 @@
         <button type="button" data-command="clear-changes" title="Hide this list">Done</button></div>
       <ul class="change-list" id="change-list"></ul>
     </section>
-    <details class="more not-simple" id="code-more">
+    <details class="more" id="code-more">
       <summary>More options</summary>
       <div class="card panel">
         <div class="row"><button type="button" data-command="stage">Send folder to preview…</button>
@@ -259,6 +259,8 @@
     <h2 id="consent-title"></h2>
     <p id="consent-text"></p>
     <ul class="consent-points" id="consent-points"></ul>
+    <label id="consent-provider-row" hidden><input type="checkbox" id="consent-provider"> <span id="consent-provider-label"></span></label>
+    <button type="button" data-open-hosting id="consent-hosting" hidden>Open workspace model access</button>
     <div class="modal-actions">
       <button type="button" data-consent="no">Not now</button>
       <button type="button" class="primary" data-consent="yes" id="consent-yes">I understand, continue</button>

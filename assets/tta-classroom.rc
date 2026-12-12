@@ -1,8 +1,8 @@
 101 ICON "assets/tta-classroom.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,42,0
-PRODUCTVERSION 0,1,42,0
+FILEVERSION 0,1,43,0
+PRODUCTVERSION 0,1,43,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -12,12 +12,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "The Tech Academy"
       VALUE "FileDescription", "The Tech Academy AI Portal"
-      VALUE "FileVersion", "0.1.42"
+      VALUE "FileVersion", "0.1.43"
       VALUE "InternalName", "tta-classroom"
       VALUE "LegalCopyright", "Copyright The Tech Academy"
       VALUE "OriginalFilename", "TTA AI Portal.exe"
       VALUE "ProductName", "The Tech Academy AI Portal"
-      VALUE "ProductVersion", "0.1.42"
+      VALUE "ProductVersion", "0.1.43"
     END
   END
   BLOCK "VarFileInfo"

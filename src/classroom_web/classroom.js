@@ -239,22 +239,38 @@
     const editor = kind === "hosted";
     const own = !chat && !editor && ["openai", "anthropic"].includes(state.ownKeys?.use);
     const model = own ? (state.ownKeys.use === "openai" ? "your OpenAI key" : "your Claude key") : "TTA Auto";
-    const transport = state.role === "staff"
-      ? "TTA Auto can use the school’s private model or approved hosted Claude."
-      : "TTA Auto uses the school’s private model. DeepSeek can receive the new request only when it is already approved and enabled for this project.";
+    const managed = !own && !editor;
+    const staff = state.role === "staff";
+    const transport = staff
+      ? "TTA Auto may use the school’s private model or approved hosted Claude. You can separately allow DeepSeek for new public questions."
+      : "TTA Auto uses the school’s private model. Where approved for this workspace, DeepSeek may receive a new question only, with no previous messages or tool output.";
     byId("consent-title").textContent = chat ? "Before you ask TTA Auto" : editor ? "Open OpenCode with TTA Auto" : "Before Codex starts";
     byId("consent-text").textContent = own
       ? "This coding conversation, relevant project excerpts and tool output may go directly to the provider for " + model + ". Your key pays for those requests."
       : chat ? "Your question, conversation and any attachments you choose go through the TTA gateway. " + transport
-      : editor ? "OpenCode sends prompts, relevant project excerpts and tool output through the TTA gateway. TTA Auto may use external providers already approved for this workspace."
+      : editor ? "OpenCode sends prompts, relevant project excerpts and tool output through the TTA gateway. TTA Auto can use only providers already approved for this workspace."
       : "Your prompt, relevant project excerpts and tool output go through the TTA gateway. " + transport;
     const points = chat
       ? ["Chat can’t edit your files. Send attachments only when you want them included.", "Don’t share passwords or personal details."]
       : ["Only the selected project folder is in scope.", "Publishing to the preview server is a separate action."];
     if (!own) points.push("Requests count toward your project’s AI allowance.");
     if (editor) points.push("Choose “Private local Qwen” to keep model requests on the private route.");
+    if (managed && staff) points.push("Only allow DeepSeek for prompts that contain no personal information, credentials or private material.");
+    if (managed && !staff) points.push("If you allow Claude below and it is separately approved for this workspace, Claude can receive conversation history, relevant project excerpts and tool output. Do not share private material.");
     byId("consent-points").replaceChildren(...points.map(point => element("li", point)));
-    consentAction = then;
+    byId("consent-provider-row").hidden = !managed;
+    byId("consent-provider").checked = false;
+    byId("consent-provider-label").textContent = staff
+      ? "Allow DeepSeek for public material in this workspace"
+      : "Allow Claude to receive conversation and project context";
+    byId("consent-hosting").hidden = state.role !== "student";
+    const approvedProject = state.selectedProject;
+    const approvedRole = state.role;
+    consentAction = () => {
+      if (state?.signedIn && state.selectedProject === approvedProject && state.role === approvedRole) {
+        then(managed && byId("consent-provider").checked);
+      }
+    };
     consentReturn = document.activeElement;
     byId("consent").hidden = false;
     byId("consent-yes").focus();
@@ -355,7 +371,8 @@
     }));
     byId("chat-hint").textContent = chat.running ? "TTA AI is answering…"
       : sendable ? "Press Enter to send, Shift+Enter for a new line."
-      : "Chat needs a project your school approved for TTA AI.";
+      : state.chatMatchesProject === false ? "Switch back to this conversation’s workspace or start a new chat."
+      : "Chat needs an approved workspace for TTA Auto.";
     if (!force && key === lastAsk) return;
     const grew = (JSON.parse(lastAsk || "{\"messages\":[]}").messages || []).length < chat.messages.length;
     lastAsk = key;
@@ -839,6 +856,9 @@
 
   window.renderClassroom = next => {
     const changedUser = Boolean(state?.signedIn) !== next.signedIn;
+    const consentChanged = changedUser || state?.role !== next.role || state?.selectedProject !== next.selectedProject
+      || state?.ownKeys?.use !== next.ownKeys?.use || state?.selectedModel !== next.selectedModel;
+    if (consentAction && consentChanged) closeConsent(false);
     const previousDraft = state?.codex?.restorePrompt;
     const previousStatus = state?.status;
     const wasReady = state ? readiness().all : false;
@@ -904,6 +924,7 @@
     }
     if (!button || button.disabled) return;
     if (button.dataset.consent) { closeConsent(button.dataset.consent === "yes"); return; }
+    if (button.hasAttribute("data-open-hosting")) { closeConsent(false); send("workspace"); return; }
     if (button.hasAttribute("data-personalise")) { openPersonalise(); return; }
     if (button.hasAttribute("data-close-look")) { closePersonalise(); return; }
     if (button.hasAttribute("data-report-problem")) { openReport(button.dataset.reportProblem); return; }
@@ -922,7 +943,7 @@
     if (button.dataset.openCode) {
       const id = button.dataset.openCode;
       const open = () => { send("open-code-session", id); show("code"); };
-      if (state.codexConsented) open(); else askConsent("code", () => { send("codex-consent"); open(); });
+      if (state.codexConsented) open(); else askConsent("code", allowProvider => { send("codex-consent", allowProvider); open(); });
       return;
     }
     if (button.dataset.copy !== undefined) { copyText(button); return; }
@@ -1008,7 +1029,7 @@
       if (event.key === "Escape") { event.preventDefault(); closeConsent(false); }
       else if (event.key === "Tab") {
         // Keep keyboard focus inside the dialog.
-        const buttons = [...byId("consent").querySelectorAll("button")];
+        const buttons = [...byId("consent").querySelectorAll("button,input")].filter(control => !control.closest("[hidden]"));
         const index = buttons.indexOf(document.activeElement);
         event.preventDefault();
         buttons[(index + (event.shiftKey ? buttons.length - 1 : 1)) % buttons.length].focus();
@@ -1027,7 +1048,7 @@
     if (!state || state.codex?.running || !state.controls?.["coding-prompt"]) return;
     const go = () => { lastCodePrompt = prompt; send("coding-prompt", prompt); byId("codex-prompt").value = ""; };
     if (state.codexConsented) go();
-    else askConsent("code", () => { send("codex-consent"); go(); });
+    else askConsent("code", allowProvider => { send("codex-consent", allowProvider); go(); });
   }
   /* Report a problem: a picture of the window is taken before the form appears. */
   let reportReturn = null;
@@ -1164,7 +1185,7 @@
   });
   function sendChat(prompt) {
     if (state.chatConsented) send("chat-prompt", prompt);
-    else askConsent("chat", () => { send("chat-consent"); send("chat-prompt", prompt); });
+    else askConsent("chat", allowProvider => { send("chat-consent", allowProvider); send("chat-prompt", prompt); });
   }
   byId("home-ask").addEventListener("submit", event => {
     event.preventDefault();

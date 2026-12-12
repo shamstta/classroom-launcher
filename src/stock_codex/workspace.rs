@@ -271,10 +271,20 @@ fn known_gateway_failure(status: u16, reason: &str) -> Option<&'static str> {
         (502, "Claude did not return a verifiable result. The reservation remains held." |
               "Provider usage is unverified. The reservation remains held.") =>
             Some("The provider result could not be verified. The reservation remains held."),
-        (503, "Private Qwen is unavailable for this project." | "The private model is unavailable.") =>
-            Some("The private model is unavailable. No retry was sent."),
+        (503, "Private Qwen is unavailable for this project." | "The private model is unavailable." |
+              "Private Qwen is unavailable. No hosted request was sent.") =>
+            Some("The private model is unavailable. No hosted request was sent."),
+        (429 | 503, "Private Qwen is busy. No hosted request was sent.") =>
+            Some("Private Qwen is busy. No hosted request was sent."),
+        (502 | 503, "Private Qwen did not return a result. No retry or hosted request was sent.") =>
+            Some("Private Qwen did not return a result. No retry or hosted request was sent."),
         _ => None,
     }
+}
+
+fn actual_auto_route(value: Option<&str>) -> Option<&str> {
+    value.filter(|route| matches!(*route, "qwen" | "claude-haiku" | "deepseek-flash" |
+        "deepseek-v4-flash" | "deepseek-v4-pro" | "local-title"))
 }
 
 /// Adds the gateway's own reason (and what to try) to a failed Codex turn.
@@ -473,6 +483,12 @@ mod platform {
         }
     }
 
+    fn log_auto_route(surface: &str, response: &ureq::Response) {
+        if let Some(route) = actual_auto_route(response.header("X-TTA-Actual-Route")) {
+            crate::diagnostics::log(&format!("{surface}: TTA Auto answered via {route}"));
+        }
+    }
+
     struct Grant {
         token: String,
         ends: Instant,
@@ -537,6 +553,7 @@ mod platform {
         host: String,
         endpoint: String,
         route: Route,
+        allow_extra_provider: bool,
         status: std::sync::atomic::AtomicU16,
         /// The gateway's own reason for the last refused request.
         reason: std::sync::Mutex<String>,
@@ -644,6 +661,11 @@ mod platform {
                 .agent
                 .request(method, &format!("{}/{path}", self.endpoint))
                 .set("Authorization", &format!("Bearer {token}"));
+            let request = if self.allow_extra_provider && method == "POST" && path == "responses" {
+                request.set("X-TTA-Auto-Providers", "deepseek,anthropic")
+            } else {
+                request
+            };
             Ok(request.set("X-TTA-Codex-Policy", "auto").set(
                 "X-TTA-Codex-Platform",
                 if cfg!(target_os = "macos") { "macos" } else { "windows" },
@@ -847,14 +869,11 @@ mod platform {
                 );
             };
             let status = response.status();
-            let reply_headers: Vec<String> = response.headers_names().into_iter()
-                .filter(|name| !name.eq_ignore_ascii_case("set-cookie"))
-                .map(|name| format!("{name}: {}", response.header(&name).unwrap_or("")))
-                .collect();
-            crate::diagnostics::log(&format!(
-                "#{id} <- {status} {} after {:.1}s; headers: {}",
-                response.status_text(), started.elapsed().as_secs_f32(), reply_headers.join("; "),
-            ));
+            crate::diagnostics::log(&format!("#{id} <- {status} {} after {:.1}s",
+                response.status_text(), started.elapsed().as_secs_f32()));
+            if self.own().is_none() && verb == "POST" && status == 200 {
+                log_auto_route("Code", &response);
+            }
             let content = match response
                 .header("Content-Type")
                 .and_then(|value| value.split(';').next())
@@ -937,10 +956,11 @@ mod platform {
         prompt: &str,
         resume: Option<&str>,
         allow_hosted: bool,
+        allow_extra_provider: bool,
         event: impl FnMut(crate::stock_codex::CodingEvent),
     ) -> Result<String, String> {
         STOP_CODE.store(false, std::sync::atomic::Ordering::Release);
-        let result = start_turn(device, project_id, selected, prompt, resume, allow_hosted, event);
+        let result = start_turn(device, project_id, selected, prompt, resume, allow_hosted, allow_extra_provider, event);
         if let Err(error) = &result {
             crate::diagnostics::log(&format!("Code turn ended with an error shown to the user: {error}"));
         }
@@ -954,6 +974,7 @@ mod platform {
         prompt: &str,
         resume: Option<&str>,
         allow_hosted: bool,
+        allow_extra_provider: bool,
         event: impl FnMut(crate::stock_codex::CodingEvent),
     ) -> Result<String, String> {
         let scope = account_access(Some(device));
@@ -1027,6 +1048,7 @@ mod platform {
             private: format!("/{}", random()?),
             host,
             route,
+            allow_extra_provider,
             status: std::sync::atomic::AtomicU16::new(0),
             reason: Default::default(),
         };
@@ -1087,6 +1109,7 @@ mod platform {
         history: &[(bool, String)],
         prompt: &str,
         allow_hosted: bool,
+        allow_extra_provider: bool,
         context: &str,
         mut delta: impl FnMut(&str),
     ) -> Result<(), String> {
@@ -1119,6 +1142,7 @@ mod platform {
             host: String::new(),
             endpoint: format!("{ORIGIN}{}", route.endpoint(project_id)?),
             route,
+            allow_extra_provider,
             status: std::sync::atomic::AtomicU16::new(0),
             reason: Default::default(),
         };
@@ -1155,6 +1179,7 @@ mod platform {
                 (false, Some(message)) => format!("TTA AI could not answer: {}", clean(&message)),
             });
         }
+        log_auto_route("Chat", &response);
         read_chat_stream(response.into_reader(), &mut delta)
     }
 
@@ -1192,6 +1217,7 @@ mod platform {
             host: String::new(),
             endpoint: format!("{ORIGIN}{}", route.endpoint(project_id)?),
             route,
+            allow_extra_provider: false,
             status: std::sync::atomic::AtomicU16::new(0),
             reason: Default::default(),
         };
@@ -1234,6 +1260,7 @@ mod platform {
                 (false, Some(message)) => format!("TTA AI could not answer: {}", clean(&message)),
             });
         }
+        log_auto_route("OpenCode", &response);
         read_tool_stream(response.into_reader())
     }
 
@@ -1730,6 +1757,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
             host: local.server_addr().to_ip().unwrap().to_string(),
             endpoint: format!("http://{}/v1", claude.server_addr().to_ip().unwrap()),
             route: Route::StaffClaude,
+            allow_extra_provider: false,
             status: std::sync::atomic::AtomicU16::new(0),
             reason: Default::default(),
         };
@@ -1843,6 +1871,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                 host: local.server_addr().to_ip().unwrap().to_string(),
                 endpoint: format!("http://{}/fixture", upstream.server_addr().to_ip().unwrap()),
                 route,
+                allow_extra_provider: true, // both roles explicitly opted in for this fixture
                 status: std::sync::atomic::AtomicU16::new(0),
             reason: Default::default(),
             };
@@ -1855,6 +1884,11 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                     while let Some(mut request) = upstream.recv_timeout(Duration::from_secs(120)).unwrap() {
                         let policy = request.headers().iter().find(|h| h.field.equiv("X-TTA-Codex-Policy")).map(|h| h.value.as_str());
                         assert_eq!(policy, if request.url().ends_with("/revoke") { None } else { Some("auto") });
+                        let providers = request.headers().iter().find(|h| h.field.equiv("X-TTA-Auto-Providers"))
+                            .map(|h| h.value.as_str());
+                        assert_eq!(providers, if request.url().ends_with("/responses") {
+                            Some("deepseek,anthropic")
+                        } else { None });
                         if request.method().as_str() == "GET" {
                             let models = json!({"data":[{"id":route.model(),"owned_by":route.provider().2}]});
                             request.respond(Response::from_string(models.to_string()).with_header(header("Content-Type","application/json"))).unwrap();
@@ -2006,6 +2040,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
             host: host.clone(),
             endpoint,
             route: Route::StaffClaude,
+            allow_extra_provider: false,
             status: std::sync::atomic::AtomicU16::new(0),
             reason: Default::default(),
         };
@@ -2037,6 +2072,7 @@ You cannot browse the web; say so only for live facts such as news, prices or we
                     .unwrap();
                 assert_eq!(forwarded.method().as_str(), "POST");
                 assert_eq!(forwarded.url(), "/fixture/responses");
+                assert!(!forwarded.headers().iter().any(|header| header.field.equiv("X-TTA-Auto-Providers")));
                 assert_eq!(forwarded.headers().iter().filter(|header| header.field.equiv("X-TTA-Codex-Policy"))
                     .map(|header| header.value.as_str()).collect::<Vec<_>>(), ["auto"]);
                 assert_eq!(
@@ -2247,6 +2283,8 @@ data: {\"type\":\"response.output_text.delta\",\"delta\":\"repeats.\"}\n\ndata: 
         let timed_out = "Claude took too long to reply. No retry was sent. The reservation remains held pending verification.";
         assert_eq!(known_gateway_failure(502, timed_out), Some(timed_out));
         assert_eq!(known_gateway_failure(502, "Sensitive error not approved for display"), None);
+        assert_eq!(actual_auto_route(Some("deepseek-v4-pro")), Some("deepseek-v4-pro"));
+        assert_eq!(actual_auto_route(Some("unknown-provider")), None);
         assert_eq!(gateway_failure("x", Some("stream disconnected")), None);
         let cut = codex_failure(Some("Incomplete response returned, reason: max_output_tokens"), "").unwrap();
         assert!(cut.contains("too long") && cut.contains("continue") && !cut.contains("max_output"), "{cut}");

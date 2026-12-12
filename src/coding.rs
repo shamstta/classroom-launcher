@@ -29,7 +29,7 @@ pub const AUTO_LABEL: &str = "TTA Auto";
 
 /// OpenCode's existing Auto contract has separate provider approvals from Codex.
 pub fn opencode_auto_choices(device: &NativeDevice, id: &str) -> Result<Vec<String>, String> {
-    Ok(hosted_models(device, id)?.into_iter().filter(|alias| alias == AUTO).collect())
+    Ok(if hosted_models(device, id)?.iter().any(|alias| alias == AUTO) { vec![AUTO.into()] } else { Vec::new() })
 }
 
 /// Instructions for OpenCode steps on the TTA AI route.
@@ -864,8 +864,8 @@ impl Bridge<'_> {
         }
         history.reverse();
         let mut prompt = core + &history.concat() + &goal_line;
-        // A model that tries to write a whole page in one step runs out of output and its
-        // answer is cut off. It is asked once more, for a smaller step, before giving up.
+        // The private route can try a smaller local step when it reaches its output limit.
+        // Managed Auto may incur hosted usage, so a length stop waits for the user.
         let mut attempt = 0;
         loop {
         // OpenCode can send identical explicit Continue text after separate failures.
@@ -907,7 +907,7 @@ impl Bridge<'_> {
         let cost = packet["cost_upper_usd"].as_str().and_then(|s| s.parse::<f64>().ok());
         let local = actual == ("tta-local".into(), "staff-local".into()) && cost == Some(0.0);
         let route_ok = if let Some(route) = self.route {
-            (self.identity.role() == Role::Staff && route.alias == "Auto" && local)
+            (route.alias == AUTO && local)
                 || route.providers.contains(&actual) && cost.is_some_and(|amount| amount.is_finite() && amount >= 0.0)
         } else { local };
         if !route_ok { return stop("The service returned a route outside this approved session."); }
@@ -918,7 +918,7 @@ impl Bridge<'_> {
                 packet["finish_reason"].as_str().filter(|reason| reason.len() <= 24 && reason.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')).unwrap_or("unknown"),
                 cost.map_or("unknown".into(), |amount| format!("{amount:.4}"))));
         }
-        if packet["finish_reason"] == "length" && !prompt.contains(SMALLEST) && attempt < 3 {
+        if self.route.is_none() && packet["finish_reason"] == "length" && !prompt.contains(SMALLEST) && attempt < 3 {
             attempt += 1;
             crate::diagnostics::log("OpenCode step was cut off at the output limit; asking for a smaller step");
             prompt.push('\n');
@@ -926,6 +926,9 @@ impl Bridge<'_> {
             continue;
         }
         if packet["finish_reason"] == "length" {
+            if self.route.is_some() {
+                return stop("TTA Auto reached the output limit. Completed local edits remain on disk. No retry was sent. Ask for one part at a time.");
+            }
             return stop("The answer was too long for the selected model, even in a smaller step. Completed local edits remain on disk. Ask for one part at a time, for example \"make the home page first\".");
         }
         let result = packet["content"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
@@ -1286,6 +1289,48 @@ mod tests {
         let tools_list = json!([{"type":"function","function":{"name":"tta_read"}},{"type":"function","function":{"name":"tta_write"}}]);
         let (reply,_) = bridge.complete(&json!({"model":MODEL,"messages":messages,"tools":tools_list}));
         assert_eq!(reply["content"], "improved");
+    }
+
+    #[test]
+    fn native_opencode_auto_keeps_role_scope_and_never_retries_a_hosted_length_stop() {
+        use std::sync::atomic::AtomicUsize;
+        for (role, backend) in [(Role::Staff, "Auto"), (Role::Student, "student-project-auto")] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().canonicalize().unwrap();
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let fixture_calls = calls.clone();
+            let device = crate::identity::fixture_portal(role, move |operation, payload| {
+                assert_eq!(operation, "inference");
+                assert_eq!(payload.as_ref().unwrap()["project"], "fixture-app");
+                assert_eq!(payload.as_ref().unwrap()["environment"], "staging");
+                assert_eq!(payload.as_ref().unwrap()["model"], backend);
+                let count = fixture_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(match count {
+                    0 => json!({"provider":"deepseek","model":"deepseek-flash",
+                        "cost_upper_usd":"0.01","finish_reason":"length"}),
+                    1 => json!({"provider":"tta-local","model":MODEL,"cost_upper_usd":"0",
+                        "finish_reason":"stop","content":r#"{"text":"private result"}"#}),
+                    _ => json!({"provider":"openai","model":"unapproved","cost_upper_usd":"0.01",
+                        "finish_reason":"stop","content":r#"{"text":"should not show"}"#}),
+                })
+            });
+            let tools = ["read"].into_iter().map(str::to_owned).collect();
+            let project = Project { id: "fixture-app".into(), permissions: BTreeSet::new() };
+            let route = Route { alias: AUTO.into(), backend: backend.into(),
+                providers: [("deepseek".into(),"deepseek-flash".into())].into_iter().collect() };
+            let checkout = Checkout::open(&folder, &device, &project.id).unwrap();
+            let bridge = Bridge { project: &project, identity: &device, checkout: Mutex::new(checkout), tools: &tools,
+                authorization: "Bearer fixture".into(), host: "127.0.0.1:1".into(), route: Some(&route), gateway: false,
+                seen: Mutex::new(std::collections::BTreeMap::new()), fixture: None };
+            let turn = |question: &str| bridge.complete(&json!({"model":AUTO,
+                "messages":[{"role":"user","content":question}],
+                "tools":[{"type":"function","function":{"name":"tta_read"}}]})).0;
+            assert!(turn("First hosted question")["content"].as_str().unwrap().contains("No retry was sent"));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(turn("Try a different question")["content"], "private result");
+            assert!(turn("Request a third distinct answer")["content"].as_str().unwrap().contains("outside this approved session"));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+        }
     }
 
     #[test]

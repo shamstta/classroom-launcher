@@ -202,12 +202,14 @@ struct CodexChat {
     panel: ConversationPanel,
     project: SelectedProject,
     session: Option<String>,
+    allow_extra_provider: bool,
 }
 
 struct QuestionChat {
     panel: ConversationPanel,
     project: String,
     history: Vec<(bool, String)>,
+    allow_extra_provider: bool,
 }
 
 impl Drop for ConversationPanel {
@@ -1300,17 +1302,15 @@ fn open_codex() {
             let Some(project) = (unsafe { choose_index(&names) }).and_then(|index| projects.get(index)) else { return; };
             let saved = coding::remembered_folder(&device, &project.id).ok().flatten();
             let Some(folder) = choose_location("Use this local workspace folder", true, saved.as_deref()) else { return; };
-            let disclosure = match device.role() {
-                identity::Role::Staff => "Allow TTA Auto to process prompts, relevant project excerpts and tool output? Staff coding may use approved hosted Claude. Staging always requires a separate action.",
-                identity::Role::Student => "TTA Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
-            };
-            if !confirm("Open Codex with TTA Auto", disclosure, "Open coding window") { return; }
+            let disclosure = crate::onboarding_ui::AUTO_CODE_NOTICE;
+            let Some(allow_extra_provider) = confirm_auto("Open Codex with TTA Auto", disclosure, "Open coding window", device.role())
+                else { return; };
             let selection = SelectedProject {
                 role: device.role(), seat: device.seat().into(), id: project.id.clone(), folder,
             };
             screen(|view| unsafe {
                 view.selected = Some(selection.clone());
-                open_codex_panel(view, selection, true);
+                open_codex_panel(view, selection, true, allow_extra_provider);
                 update_setup(view);
             });
             line("Classroom checks model access when you send.");
@@ -1318,11 +1318,11 @@ fn open_codex() {
     });
 }
 
-unsafe fn open_codex_panel(view: &mut Screen, project: SelectedProject, visible: bool) {
+unsafe fn open_codex_panel(view: &mut Screen, project: SelectedProject, visible: bool, allow_extra_provider: bool) {
     let heading = format!("{} · {}", project.id, project.folder.display());
     let panel = conversation_panel(view, "Code · TTA Auto", &heading,
         "Ask Codex to edit or test your project", SEND_CODEX, CLOSE_CODEX, visible);
-    view.codex_chat = Some(CodexChat { panel, project, session: None });
+    view.codex_chat = Some(CodexChat { panel, project, session: None, allow_extra_provider });
 }
 
 unsafe fn conversation_panel(view: &Screen, title: &str, heading: &str, placeholder: &str,
@@ -1406,15 +1406,13 @@ fn open_ask() {
             if projects.is_empty() { line("No workspace is approved for TTA Auto Chat."); return; }
             let names = projects.iter().map(|project| project.id.clone()).collect::<Vec<_>>();
             let Some(project) = (unsafe { choose_index(&names) }).and_then(|index| projects.get(index)) else { return; };
-            let notice = match device.role() {
-                identity::Role::Staff => "Your questions and conversation go through TTA Auto. The school’s private model or approved hosted Claude may answer. Chat has no access to your project files.",
-                identity::Role::Student => "Your questions and conversation go through TTA Auto. It uses the school’s private model, with DeepSeek only for an approved project that has opted in. Chat has no access to your project files.",
-            };
-            if !confirm("Before you ask TTA Auto", notice, "Open Chat") { return; }
+            let notice = crate::onboarding_ui::AUTO_CHAT_NOTICE;
+            let Some(allow_extra_provider) = confirm_auto("Before you ask TTA Auto", notice, "Open Chat", device.role())
+                else { return; };
             screen(|view| unsafe {
                 let panel = conversation_panel(view, "Chat · TTA Auto", &project.id,
                     "Ask a question", SEND_ASK, CLOSE_ASK, true);
-                view.ask_chat = Some(QuestionChat { panel, project: project.id.clone(), history: Vec::new() });
+                view.ask_chat = Some(QuestionChat { panel, project: project.id.clone(), history: Vec::new(), allow_extra_provider });
             });
             line("TTA Auto Chat is ready.");
         });
@@ -1423,7 +1421,7 @@ fn open_ask() {
 
 fn send_ask_prompt() {
     let Some(device) = ACCOUNT.lock().ok().and_then(|slot| slot.clone()).filter(|device| device.active()) else { return; };
-    let Some((project, history, prompt)) = screen(|view| {
+    let Some((project, history, prompt, allow_extra_provider)) = screen(|view| {
         let chat = view.ask_chat.as_mut()?;
         let field = chat.panel.prompt as Obj;
         let prompt = unsafe {
@@ -1444,13 +1442,13 @@ fn send_ask_prompt() {
             send!(chat.panel.send as Obj, "setEnabled:", (false): bool => ());
         }
         render_conversation(&chat.panel);
-        Some((chat.project.clone(), chat.history.clone(), prompt))
+        Some((chat.project.clone(), chat.history.clone(), prompt, chat.allow_extra_provider))
     }).flatten() else { return; };
     begin("TTA Auto is working…", move || {
         let mut reply = String::new();
         let staff = device.role() == identity::Role::Staff;
         let context = crate::chat_context::build(None, staff, None);
-        let result = stock_codex::chat_turn(&device, &project, &history, &prompt, staff, &context, |part| reply.push_str(part));
+        let result = stock_codex::chat_turn(&device, &project, &history, &prompt, staff, allow_extra_provider, &context, |part| reply.push_str(part));
         post(move || {
             if !device.active() { return; }
             screen(|view| {
@@ -1475,7 +1473,7 @@ fn send_ask_prompt() {
 
 fn send_coding_prompt() {
     let Some(device) = ACCOUNT.lock().ok().and_then(|slot| slot.clone()).filter(|device| device.active()) else { return; };
-    let Some((project, session, prompt)) = screen(|view| {
+    let Some((project, session, prompt, allow_extra_provider)) = screen(|view| {
         let chat = view.codex_chat.as_mut()?;
         if !chat.project.matches(&device) { return None; }
         let prompt = unsafe {
@@ -1497,12 +1495,12 @@ fn send_coding_prompt() {
             send!(chat.panel.send as Obj, "setEnabled:", (false): bool => ());
         }
         render_conversation(&chat.panel);
-        Some((chat.project.clone(), chat.session.clone(), prompt))
+        Some((chat.project.clone(), chat.session.clone(), prompt, chat.allow_extra_provider))
     }).flatten() else { return; };
     begin("Codex is working in your selected local folder…", move || {
         let result = stock_codex::run_turn(
             &device, &project.id, &project.folder, &prompt, session.as_deref(),
-            device.role() == identity::Role::Staff,
+            device.role() == identity::Role::Staff, allow_extra_provider,
             |event| post(move || show_coding_event(event)),
         );
         post(move || {
@@ -1731,6 +1729,38 @@ extern "C" fn should_terminate(_: Obj, _: Sel, _: Obj) -> usize {
         2 // NSTerminateLater
     } else {
         1 // NSTerminateNow
+    }
+}
+
+fn confirm_auto(title: &str, detail: &str, action: &str, role: identity::Role) -> Option<bool> {
+    unsafe {
+        let dialog = send!(class("NSAlert\0"), "new" => Obj);
+        send!(dialog, "setMessageText:", (string(title)): Obj => ());
+        let (detail, opt_in) = match role {
+            identity::Role::Staff => (
+                format!("{detail} DeepSeek may receive a new public question. Enable it only for material without personal information, credentials or private details."),
+                "Allow DeepSeek for public material in this workspace",
+            ),
+            identity::Role::Student => (
+                format!("{detail} If already approved for this workspace, DeepSeek can receive a new question only. It receives no previous messages or tool output. If you also allow Claude below, it can receive conversation history, relevant project excerpts and tool output, after separate workspace approval. Do not share private material."),
+                "Allow Claude to receive conversation and project context",
+            ),
+        };
+        send!(dialog, "setInformativeText:", (string(&detail)): Obj => ());
+        send!(dialog, "addButtonWithTitle:", (string(action)): Obj => ());
+        send!(dialog, "addButtonWithTitle:", (string("Cancel")): Obj => ());
+        if role == identity::Role::Student {
+            send!(dialog, "addButtonWithTitle:", (string("Open workspace model access")): Obj => ());
+        }
+        let checkbox = send!(class("NSButton\0"), "checkboxWithTitle:target:action:",
+            (string(opt_in)): Obj, (std::ptr::null_mut()): Obj, (std::ptr::null_mut()): Sel => Obj);
+        frame(checkbox, rect(0.0, 0.0, 440.0, 29.0));
+        send!(dialog, "setAccessoryView:", (checkbox): Obj => ());
+        let decision = send!(dialog, "runModal" => isize);
+        let accepted = (decision == 1000).then(|| send!(checkbox, "state" => isize) == 1);
+        send!(dialog, "release" => ());
+        if decision == 1002 && role == identity::Role::Student { open_workspace(); }
+        accepted
     }
 }
 
@@ -1969,7 +1999,7 @@ unsafe fn smoke_hidden() -> Result<(), String> {
         return screen(|view| {
             open_codex_panel(view, SelectedProject {
                 role, seat: "fixture".into(), id: "classroom-bookings".into(), folder: PathBuf::from("/tmp/Classroom Demo"),
-            }, false);
+            }, false, false);
             let chat = view.codex_chat.as_mut().ok_or("No coding panel.")?;
             for event in [
                 stock_codex::CodingEvent::Message("I’ll update the booking formatter and run the existing tests.".into()),

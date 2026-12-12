@@ -72,7 +72,7 @@ fn code_turn(device: &NativeDevice, project: &str, folder: &Path, prompt: &str, 
     -> (Result<String, String>, String) {
     let mut events = Vec::new();
     let result = crate::stock_codex::run_turn(
-        device, project, folder, prompt, resume, device.role() == Role::Staff,
+        device, project, folder, prompt, resume, device.role() == Role::Staff, false,
         |event| events.push(match event {
             crate::stock_codex::CodingEvent::Message(text) => format!("assistant: {}", text.chars().take(300).collect::<String>()),
             crate::stock_codex::CodingEvent::CommandStarted => "command started".into(),
@@ -129,7 +129,7 @@ pub(crate) fn run(device: &NativeDevice, full: bool, mut progress: impl FnMut(&s
     let mut answer = String::new();
     let chat = if project.is_empty() { Err("skipped: no project".to_owned()) } else {
         crate::stock_codex::chat_turn(device, &project, &[], "Reply with exactly the word OK and nothing else.",
-            device.role() == Role::Staff, &crate::chat_context::build(None, device.role() == Role::Staff, None), |text| answer.push_str(text))
+            device.role() == Role::Staff, false, &crate::chat_context::build(None, device.role() == Role::Staff, None), |text| answer.push_str(text))
     };
     check("Chat answers", at_chat, chat.is_ok() && answer.to_ascii_uppercase().contains("OK"),
         format!("result={:?}\nanswer={:?}", chat.as_ref().err(), answer.chars().take(200).collect::<String>()), &mut checks);
@@ -300,7 +300,7 @@ pub(crate) fn check_reply_limit() -> i32 {
     let mut answer = String::new();
     let result = crate::stock_codex::chat_turn(&device, &project, &[],
         "Write every whole number from 1 to 900 in order, separated by single spaces, on one line. Output nothing else.",
-        device.role() == Role::Staff, "", |text| answer.push_str(text));
+        device.role() == Role::Staff, false, "", |text| answer.push_str(text));
     let numbers: Vec<u32> = answer.split_whitespace().filter_map(|word| word.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect();
     let highest = numbers.iter().copied().max().unwrap_or(0);
     let verdict = match (&result, highest) {
